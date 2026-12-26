@@ -59,26 +59,27 @@ version that is an MSBuild property (`Version="$(SerilogVersion)"`) is never ove
 told to change the property instead.
 
 On a large solution `dotnet list package --outdated` takes minutes and `--vulnerable` can take much
-longer. So once the package list is in, nuget.nvim asks nuget.org directly, which answers in
-seconds:
+longer. So once the package list is in, nuget.nvim asks each package's feed directly — nuget.org or
+a private one, see [Private feeds](#private-feeds) — which answers in seconds:
 
 - **newer versions** from the package's version list
 - **vulnerabilities** from nuget.org's vulnerability database — the one NuGet audit itself uses —
   checked against every resolved version, transitive ones included
 - **deprecations** from each installed version's metadata
 
-`dotnet list package --outdated` keeps running in the background and has the last word: it is the
-only way to see newer versions on private feeds. The header says when it is still at it.
+`dotnet list package --outdated` keeps running in the background and has the last word: it asks
+every feed by NuGet's own rules, and it is the only way to see newer versions on a feed that cannot
+be asked directly. The header says when it is still at it.
 
 For the selected package, when it has an update, the details also read its release notes from
-nuget.org and, with `git ls-remote`, the tags of its GitHub repository. `details.fetch = false`
+its feed and, with `git ls-remote`, the tags of its GitHub repository. `details.fetch = false`
 turns both off.
 
 ## Requirements
 
 - Neovim 0.10+
 - .NET SDK 8.0.200+ (`dotnet package search`)
-- `curl`, for the quick nuget.org checks and the details pane — optional, everything else works
+- `curl`, for the quick checks and the details pane — optional, everything else works
   without it, just slower
 - `git`, to compare two versions on GitHub — optional
 - A Nerd Font for the default icons, or set your own (see `icons` below)
@@ -146,9 +147,9 @@ it is at: within the major version, the first goes to the highest 12.x and the s
 Packages the limit allows nothing for are skipped and dimmed in the list. The confirmation groups
 the updates as patch, minor and major, and names what it skips, the packages whose versions could
 not be fetched, and those whose version cannot be read (a `$(Property)`, labelled `?`). The
-versions come from nuget.org, leaving out the ones their authors unlisted; for a package it does
-not have, `U` asks the feeds first with `dotnet package search`. The highest version on the same
-major shows once the versions are known.
+versions come from the package's feed, leaving out the ones their authors unlisted; when it cannot
+be asked directly, `U` asks the feeds first with `dotnet package search`. The highest version on the
+same major shows once the versions are known.
 
 Choosing projects opens a checklist: `<Space>` toggles, `a` toggles all, `⏎` confirms, `q` cancels.
 Changes run one at a time, with progress in the header, and the window reloads when they are done.
@@ -166,8 +167,8 @@ nuget.org among `sources`; `:Nuget inline` and `:checkhealth nuget` say when one
 <PackageReference Include="Microsoft.Azure.Storage.Blob" Version="11.2.3" />  deprecated
 ```
 
-The answers come from nuget.org in a second or two and are kept for the session; opening a file
-never runs `dotnet list package`. When nuget.org cannot be reached you are told once, and it is
+The answers come from each package's feed in a second or two and are kept for the session; opening a
+file never runs `dotnet list package`. When a feed cannot be reached you are told once, and it is
 asked again when the file changes or is saved; `:Nuget inline` twice, or `r` in the window, asks
 again about everything.
 
@@ -209,6 +210,36 @@ vim.api.nvim_create_autocmd("User", {
 })
 ```
 
+### Private feeds
+
+Each package is asked about on one feed, the one it comes from, and never on another: the id of a
+private package is not sent to nuget.org. The feed is, in this order:
+
+1. the one `packageSourceMapping` gives it to in `nuget.config`
+2. the one it was downloaded from, which NuGet notes in the global packages folder
+3. the only one there is, when just one is configured
+
+When none of these says, as for a package not restored yet, nothing is asked and the answer comes
+from `dotnet`.
+
+A feed needs to speak the NuGet V3 protocol, as GitHub Packages, ProGet and BaGet do. If it is
+private, its credentials are read from `packageSourceCredentials`, in clear text or from an
+environment variable:
+
+```xml
+<packageSourceCredentials>
+  <my-feed>
+    <add key="Username" value="me" />
+    <add key="ClearTextPassword" value="%MY_FEED_TOKEN%" />
+  </my-feed>
+</packageSourceCredentials>
+```
+
+They are sent only to the feed's own host, and never shown. `NuGetPackageSourceCredentials_my-feed`
+works too. Credential providers (Azure Artifacts) and encrypted passwords are not used: packages
+from those feeds keep going through `dotnet` alone. `:checkhealth nuget` says which feeds are asked
+directly and why the others are not.
+
 ## Configuration
 
 Defaults:
@@ -224,15 +255,15 @@ require("nuget").setup({
   prerelease = false,
   -- Package sources (names or URLs from nuget.config) to use; nil uses all of them
   sources = nil,
-  -- Answer "is there a newer version / is it vulnerable / is it deprecated" from nuget.org in
+  -- Answer "is there a newer version / is it vulnerable / is it deprecated" from the feeds in
   -- seconds (needs curl). Without it the dotnet reports below are the only source, and on a
   -- large solution they take minutes.
   fast = true,
-  -- nuget.org requests in flight at once
+  -- Requests to the feeds in flight at once
   fast_concurrency = 12,
   -- dotnet reports that also run in the background and override the quick answers.
-  -- `outdated` is the only way to see newer versions on private feeds. `vulnerable` and
-  -- `deprecated` add nothing nuget.org does not know and can take many minutes; they are
+  -- `outdated` is the only way to see newer versions on a feed that cannot be asked directly.
+  -- `vulnerable` and `deprecated` rarely add anything and can take many minutes; they are
   -- forced on when `fast` is off or unavailable.
   verify = {
     outdated = true,
@@ -247,7 +278,7 @@ require("nuget").setup({
   },
   inline = {
     -- Show the latest version, vulnerabilities and deprecation at the end of each package line
-    -- in project files and Directory.*.props, from nuget.org (needs curl, `fast`, and nuget.org
+    -- in project files and Directory.*.props, from the feeds (needs curl, `fast`, and nuget.org
     -- among `sources`). Toggle it for the session with `:Nuget inline`.
     enabled = false,
     -- Keys, local to those buffers, for `:Nuget update` and `:Nuget version` on the package
@@ -261,7 +292,7 @@ require("nuget").setup({
     debounce = 350,
   },
   details = {
-    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl),
+    -- Fetch description, license, dependencies and release notes from the feeds (needs curl),
     -- and the tags to compare two versions from the package's GitHub repository (needs git)
     fetch = true,
   },
@@ -317,14 +348,13 @@ files follow your colour scheme:
 - **Private feeds in search.** Feeds that do not implement NuGet's search service (some GitHub
   Packages setups, for instance) cannot be searched; they are reported once and the other feeds
   still answer. Installing and updating from them works, since that goes through `dotnet add`.
-- **Details come from nuget.org.** Packages only on private feeds show what the search returns:
-  version, owners, description.
-- **Newer versions on private feeds** appear when `dotnet list package --outdated` finishes, which
-  on a large solution takes a couple of minutes.
-- **Versions in project files come from nuget.org.** Packages only on private feeds show nothing
-  there; `:Nuget update` and `:Nuget version` still work, from the feeds.
-- **Release notes** are for packages on nuget.org: the link the package gives, or its GitHub
-  releases page, or its notes on nuget.org. A package with none of these shows nothing.
+- **Feeds that cannot be asked directly** — those that need a credential provider (Azure Artifacts)
+  or an encrypted password, and folders. Their packages show only what the search returns, their
+  newer versions appear when `dotnet list package --outdated` finishes, which on a large solution
+  takes a couple of minutes, and in project files they show nothing; `:Nuget update` and
+  `:Nuget version` still work there, through `dotnet`.
+- **Release notes** are the link the package gives, or its GitHub releases page, or its notes on
+  nuget.org. A package with none of these shows nothing.
 - **Comparing versions** needs `git`, a GitHub repository (the package's repository or project
   site), and tags there called after the version (`1.2.3`, `v1.2.3`, `release-1.2.3`) or the
   package and the version (`Azure.Core_1.2.3`). In a repository that numbers its releases apart

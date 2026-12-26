@@ -1,5 +1,49 @@
 local M = {}
 
+--- Say of each feed whether it answers the quick checks, and why not. Names only: a feed's URL
+--- may say who its owner is, and this report gets pasted into issues.
+---@param config NugetConfig
+function M.check_feeds(config)
+  local health = vim.health
+  local feeds = require("nuget.feeds")
+  if vim.fn.executable("curl") ~= 1 or not (config.fast or config.details.fetch) then
+    return
+  end
+  feeds.clear_cache()
+  local list, broken = feeds.list(vim.fn.getcwd(), config.sources)
+  if broken then
+    return health.warn("Could not read " .. vim.fn.fnamemodify(broken, ":~:.") .. ": no feed is asked directly", {
+      "Updates still come from `dotnet list package --outdated`",
+    })
+  end
+  local why, pending = {}, 0
+  for i, feed in ipairs(list) do
+    if feed.remote and not feed.nuget_org then
+      pending = pending + 1
+      feeds.probe(feed, function(reason)
+        why[i] = reason or false
+        pending = pending - 1
+      end)
+    end
+  end
+  vim.wait(25000, function()
+    return pending == 0
+  end, 20)
+  for i, feed in ipairs(list) do
+    if feed.nuget_org then
+      health.ok("Feed " .. feed.name .. ": asked directly")
+    elseif not feed.remote then
+      health.info("Feed " .. feed.name .. ": a folder, read by dotnet only")
+    elseif why[i] == false then
+      health.ok("Feed " .. feed.name .. ": asked directly")
+    else
+      health.warn(("Feed %s is not asked directly: %s"):format(feed.name, why[i] or "it did not answer in time"), {
+        "Its packages show no details, and their updates come from `dotnet list package --outdated`",
+      })
+    end
+  end
+end
+
 function M.check()
   local health = vim.health
   local config = require("nuget").config
@@ -31,9 +75,9 @@ function M.check()
   end
 
   if not config.details.fetch then
-    health.info("Package details from nuget.org are disabled (details.fetch = false)")
+    health.info("Package details are disabled (details.fetch = false)")
   elseif vim.fn.executable("curl") == 1 then
-    health.ok("curl found: package details are fetched from nuget.org")
+    health.ok("curl found: package details are fetched from the feeds")
   else
     health.warn("curl not found: the details pane will not show descriptions, licenses, dependencies or release notes")
   end
@@ -50,13 +94,15 @@ function M.check()
   else
     local why = require("nuget.fast").why_disabled(config)
     if why then
-      health.warn("Versions in project files are on, but nuget.org cannot be asked: " .. why, {
+      health.warn("Versions in project files are on, but the feeds cannot be asked: " .. why, {
         "They need curl, `fast = true`, and nuget.org among the sources",
       })
     else
-      health.ok("Versions in project files are on, from nuget.org")
+      health.ok("Versions in project files are on")
     end
   end
+
+  M.check_feeds(config)
 
   local sln = require("nuget.solution")
   local solutions = sln.find_solutions(vim.fn.getcwd())

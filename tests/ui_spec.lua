@@ -360,6 +360,60 @@ describe("window", function()
     assert.same({ "Update to 4.4.0 (major)", "Choose version…" }, asked[1].items)
   end)
 
+  it("asks each package's own feed, and does not look for a private one on nuget.org", function()
+    local fast, feeds, registry = require("nuget.fast"), require("nuget.feeds"), require("nuget.registry")
+    local saved = { fast.latest, fast.advisories, fast.why_disabled, feeds.of, feeds.named, registry.fetch }
+    local open, notify = vim.ui.open, vim.notify
+    local private = { name = "private", url = "https://feed.example.com/index.json", remote = true, nuget_org = false }
+    local latest, metadata, folders, opened, messages = {}, {}, {}, {}, {}
+    feeds.of = function(id, folder)
+      folders[folder] = true
+      return id == "Serilog" and private or id ~= "Newtonsoft.Json" and feeds.nuget_org or nil
+    end
+    fast.why_disabled = function() end
+    fast.latest = function(ids, opts, _, on_done)
+      for _, id in ipairs(ids) do
+        latest[id] = opts.feed_of(id) or "unknown"
+      end
+      vim.schedule(on_done)
+      return { cancel = function() end }
+    end
+    fast.advisories = function(cb)
+      vim.schedule(function()
+        cb({})
+      end)
+    end
+    registry.fetch = function(id, _, cb, feed)
+      metadata[id] = feed or "unknown"
+      vim.schedule(cb)
+    end
+    vim.ui.open = function(url)
+      table.insert(opened, url)
+    end
+    ---@diagnostic disable-next-line: duplicate-set-field
+    vim.notify = function(msg)
+      table.insert(messages, msg)
+    end
+    require("nuget").setup({ solution = dir .. "/A.sln", details = { fetch = false } })
+    require("nuget").open({ package = "Serilog" })
+    local s = wait_loaded()
+    for _, asked in ipairs({ latest, metadata }) do
+      assert.equals(private, asked.Serilog)
+      assert.equals("unknown", asked["Newtonsoft.Json"])
+    end
+    for folder in pairs(folders) do
+      assert.is_not_nil(vim.iter(s.model.projects):find(function(path)
+        return vim.fs.dirname(path) == folder
+      end))
+    end
+    ui.actions.open_gallery()
+    fast.latest, fast.advisories, fast.why_disabled = saved[1], saved[2], saved[3]
+    feeds.of, feeds.named, registry.fetch = saved[4], saved[5], saved[6]
+    vim.ui.open, vim.notify = open, notify
+    assert.same({}, opened)
+    assert.is_true(vim.tbl_contains(messages, "Serilog comes from private, not from nuget.org"))
+  end)
+
   it("cycles the limit of U with b, and shows it in the hints", function()
     require("nuget").open({ tab = "updates" })
     local s = wait_loaded()

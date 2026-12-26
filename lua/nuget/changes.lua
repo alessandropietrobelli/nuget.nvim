@@ -4,7 +4,7 @@
 -- The nuspec is read rather than the catalog entry registry.lua uses, which rarely has the
 -- repository. Tags come from `git ls-remote`, which does not count against the rate limit of
 -- GitHub's API.
-local fast = require("nuget.fast")
+local feeds = require("nuget.feeds")
 local registry = require("nuget.registry")
 local semver = require("nuget.semver")
 
@@ -178,7 +178,11 @@ end
 ---@param from string? nil when the installed version cannot be read: then nothing is compared
 ---@param to string
 ---@param cb fun(changes: NugetChanges?, failed: boolean?)
-function M.fetch(id, from, to, cb)
+---@param feed NugetFeed? the package's, from `feeds.of`; without it nothing is asked
+function M.fetch(id, from, to, cb, feed)
+  if not feed then
+    return cb({})
+  end
   local key = key_of(id, from, to)
   if cache[key] then
     return cb(cache[key])
@@ -200,20 +204,23 @@ function M.fetch(id, from, to, cb)
   end
 
   local name, version = id:lower(), to:gsub("%+.*$", ""):lower()
-  fast.get(("%s%s/%s/%s.nuspec"):format(fast.flat_container, name, version, name), function(text, err)
+  local function read(text, err)
     if not text then
-      return done(err == "missing" and {} or nil, err ~= "missing")
+      local failed = err == "failed"
+      return done(not failed and {} or nil, failed)
     elseif not text:find("<package[%s>]") then
-      -- A proxy or a login page answering for nuget.org
+      -- A proxy or a login page answering for the feed
       return done(nil, true)
     end
     local nuspec = M.parse_nuspec(text)
     local repo = nuspec.repository
+    -- Only nuget.org has a page to read the notes on
+    local gallery = nuspec.notes and feed.nuget_org and registry.gallery_url(id, version)
     local changes = {
-      notes_url = only_link(nuspec.notes) or (repo and repo .. "/releases") or (nuspec.notes and registry.gallery_url(
-        id,
-        version
-      ) .. "#releasenotes-body-tab") or nil,
+      notes_url = only_link(nuspec.notes)
+        or (repo and repo .. "/releases")
+        or (gallery and gallery .. "#releasenotes-body-tab")
+        or nil,
     }
     if not repo or not from then
       return done(changes)
@@ -227,6 +234,12 @@ function M.fetch(id, from, to, cb)
       end
       done(changes, tags == nil)
     end)
+  end
+  feeds.resource(feed, "packages", function(base, err)
+    if not base then
+      return read(nil, err)
+    end
+    feeds.get(feed, ("%s%s/%s/%s.nuspec"):format(base, name, version, name), read)
   end)
 end
 

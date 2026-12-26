@@ -11,15 +11,15 @@ M.default_config = {
   prerelease = false,
   -- Package sources (names or URLs from nuget.config) to use; nil uses all of them
   sources = nil,
-  -- Answer "is there a newer version / is it vulnerable / is it deprecated" from nuget.org in
+  -- Answer "is there a newer version / is it vulnerable / is it deprecated" from the feeds in
   -- seconds (needs curl). Without it the dotnet reports below are the only source, and on a
   -- large solution they take minutes.
   fast = true,
-  -- nuget.org requests in flight at once
+  -- Requests to the feeds in flight at once
   fast_concurrency = 12,
   -- dotnet reports that also run in the background and override the quick answers.
-  -- `outdated` is the only way to see newer versions on private feeds. `vulnerable` and
-  -- `deprecated` add nothing nuget.org does not know and can take many minutes; they are
+  -- `outdated` is the only way to see newer versions on a feed that cannot be asked directly.
+  -- `vulnerable` and `deprecated` rarely add anything and can take many minutes; they are
   -- forced on when `fast` is off or unavailable.
   verify = {
     outdated = true,
@@ -34,7 +34,7 @@ M.default_config = {
   },
   inline = {
     -- Show the latest version, vulnerabilities and deprecation at the end of each package line
-    -- in project files and Directory.*.props, from nuget.org (needs curl, `fast`, and nuget.org
+    -- in project files and Directory.*.props, from the feeds (needs curl, `fast`, and nuget.org
     -- among `sources`). Toggle it for the session with `:Nuget inline`.
     enabled = false,
     -- Keys, local to those buffers, for `:Nuget update` and `:Nuget version` on the package
@@ -48,7 +48,7 @@ M.default_config = {
     debounce = 350,
   },
   details = {
-    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl),
+    -- Fetch description, license, dependencies and release notes from the feeds (needs curl),
     -- and the tags to compare two versions from the package's GitHub repository (needs git)
     fetch = true,
   },

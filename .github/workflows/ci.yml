@@ -52,6 +52,7 @@ jobs:
                   'nuget.changes',
                   'nuget.cli',
                   'nuget.fast',
+                  'nuget.feeds',
                   'nuget.health',
                   'nuget.model',
                   'nuget.plan',

@@ -1,5 +1,6 @@
 local changes = require("nuget.changes")
 local fast = require("nuget.fast")
+local feeds = require("nuget.feeds")
 
 describe("release notes", function()
   it("knows a GitHub repository however it is written", function()
@@ -96,7 +97,7 @@ describe("fetching release notes", function()
     local out
     changes.fetch("My.Package", from, to or "2.0.0", function(found, failed)
       out = { found = found, failed = failed }
-    end)
+    end, feeds.nuget_org)
     assert.is_true(vim.wait(1000, function()
       return out ~= nil
     end, 5))
@@ -154,7 +155,7 @@ describe("fetching release notes", function()
       changes.fetch("My.Package", "1.0.0", "2.0.0", function(found)
         assert.is_not_nil(found.compare_url)
         answers = answers + 1
-      end)
+      end, feeds.nuget_org)
     end
     assert.is_true(vim.wait(1000, function()
       return answers == 2

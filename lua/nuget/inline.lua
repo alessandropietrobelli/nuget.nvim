@@ -1,12 +1,14 @@
 -- The latest version, vulnerabilities and deprecation of each package, shown at the end of its
 -- line inside project files and Directory.*.props, and actions on the package under the cursor.
 --
--- Only nuget.org's quick answers are used (fast.lua, registry.lua), kept for the session:
--- opening a file never runs `dotnet list package`. What nuget.org could not be asked (no
--- network, a timeout) is not kept, so the next change or save of the file asks again. Versions
+-- Only the quick answers of each package's feed are used (feeds.lua, fast.lua, registry.lua),
+-- kept for the session: opening a file never runs `dotnet list package`. What a feed could not be
+-- asked (no network, a timeout) is not kept, nor is a package whose feed cannot be told (not
+-- restored yet), so the next change or save of the file asks again. Versions
 -- are changed in the buffer itself, where they are written, so the change can be undone and is
 -- saved with the rest of the file.
 local fast = require("nuget.fast")
+local feeds = require("nuget.feeds")
 local model = require("nuget.model")
 local registry = require("nuget.registry")
 local semver = require("nuget.semver")
@@ -41,15 +43,15 @@ local DEBOUNCE_MS = 300
 ---@field attr "version"|"versionoverride"|nil where the item writes its version
 ---@field version {value: string, start: integer, stop: integer}? byte positions in the text
 
---- By lower-case id: the versions nuget.org lists, or false when it answered that it does not
---- have the package. A package it could not be asked about has no entry.
+--- By feed and id (`key_of`): the versions the feed lists, or false when it does not have the
+--- package or does not let us see it. A package it could not be asked about has no entry.
 ---@type table<string, {versions: string[]}|false>
 local versions_cache = {}
---- By lower-case id, while its versions are being fetched: who waits for them.
+--- By the same key, while the versions are being fetched: who waits for them.
 ---@type table<string, fun()[]>
 local waiting = {}
---- By lower-case id@version: the deprecation, false when the version is not deprecated (or not
---- on nuget.org), true while it is being asked. A failed request leaves no entry.
+--- By the same key with the version: the deprecation, false when the version is not deprecated
+--- (or not on the feed), true while it is being asked. A failed request leaves no entry.
 ---@type table<string, {reasons: string[], alternative: string?}|boolean>
 local deprecations = {}
 ---@type NugetAdvisoryDb?
@@ -78,10 +80,32 @@ local function problem(key, msg)
   warned[key] = msg ~= nil or nil
 end
 
-local UNREACHABLE = "Could not reach nuget.org: some updates or deprecations in project files are not "
+local UNREACHABLE = "Could not reach %s: some updates or deprecations in project files are not "
   .. "shown. They are asked again when the file changes or is saved."
 local NO_ADVISORIES = "Could not download the nuget.org vulnerability database: vulnerable packages "
   .. "are not marked in project files. It is asked again when the file changes or is saved."
+
+--- Report the feeds that could not be reached, or that all of them were.
+---@param names table<string, true> by name
+local function report_unreachable(names)
+  local list = vim.tbl_keys(names)
+  table.sort(list)
+  problem("network", #list > 0 and UNREACHABLE:format(table.concat(list, ", ")) or nil)
+end
+
+--- The feed of a package written in a file, and the key of what that feed says about it. Nil when
+--- the feed cannot be told.
+---@param id string
+---@param path string the file
+---@param version string?
+---@return string? key, NugetFeed? feed
+local function key_of(id, path, version)
+  local feed = feeds.of(id, path ~= "" and vim.fs.dirname(path) or vim.fn.getcwd(), config().sources)
+  if not feed then
+    return nil
+  end
+  return (feed.url .. " " .. id .. (version and ("@" .. version) or "")):lower(), feed
+end
 
 ---@param buf integer
 ---@return string
@@ -180,11 +204,13 @@ local function written_of(entry, central)
   return nil, false
 end
 
---- Fetch from nuget.org the versions of the packages not known yet, `done` once they are all
---- in: those already being fetched for another buffer are waited for, not asked twice.
+--- Fetch the versions of the packages not known yet, each from its feed, `done` once they are all
+--- in: those already being fetched for another buffer are waited for, not asked twice. Packages
+--- whose feed cannot be told are left out.
 ---@param ids string[]
+---@param path string the file they are written in
 ---@param done fun()
-local function fetch_versions(ids, done)
+local function fetch_versions(ids, path, done)
   local pending = 1
   local function one_done()
     pending = pending - 1
@@ -194,10 +220,13 @@ local function fetch_versions(ids, done)
   end
   local cache, queue = versions_cache, waiting
   local missing, seen = {}, {}
+  ---@type table<string, {key: string, feed: NugetFeed}>
+  local asked = {}
   for _, id in ipairs(ids) do
-    local key = id:lower()
-    if cache[key] == nil and not seen[key] then
+    local key, feed = key_of(id, path)
+    if key and feed and cache[key] == nil and not seen[key] then
       seen[key] = true
+      asked[id] = { key = key, feed = feed }
       pending = pending + 1
       if not queue[key] then
         queue[key] = {}
@@ -207,18 +236,22 @@ local function fetch_versions(ids, done)
     end
   end
   if #missing > 0 then
-    local failed = {}
+    local failed, unreachable = {}, {}
     fast.latest(missing, {
       prerelease = true,
       concurrency = config().fast_concurrency,
+      feed_of = function(id)
+        return asked[id].feed
+      end,
       on_failed = function(id)
-        failed[id:lower()] = true
+        failed[asked[id].key] = true
+        unreachable[asked[id].feed.name] = true
       end,
     }, function(id, _, versions)
-      cache[id:lower()] = { versions = versions }
+      cache[asked[id].key] = { versions = versions }
     end, function()
       for _, id in ipairs(missing) do
-        local key = id:lower()
+        local key = asked[id].key
         if cache[key] == nil and not failed[key] then
           cache[key] = false
         end
@@ -228,7 +261,7 @@ local function fetch_versions(ids, done)
           cb()
         end
       end
-      problem("network", next(failed) and UNREACHABLE or nil)
+      report_unreachable(unreachable)
     end)
   end
   -- Always answered later, never before the caller returns
@@ -246,7 +279,7 @@ end
 --- with its kind and the same-major choice, vulnerabilities and deprecation; for a range the
 --- latest version when it is outside it. Then the central icon when the version is central.
 --- Empty when there is nothing to say (up to date, not vulnerable, not deprecated), for a
---- floating version or a property, and before nuget.org answers.
+--- floating version or a property, and before the feed answers.
 ---@param entry NugetInlineEntry
 ---@param path string the file
 ---@param central NugetCentralVersions? read from disk when not given
@@ -258,7 +291,8 @@ function M.chunks(entry, path, central)
   if not written or written:find("$(", 1, true) then
     return {}
   end
-  local known = versions_cache[entry.id:lower()]
+  local key = key_of(entry.id, path)
+  local known = key and versions_cache[key]
   if not known then
     return {}
   end
@@ -266,7 +300,7 @@ function M.chunks(entry, path, central)
   local out = {}
   if exact(written) then
     local include_prerelease = cfg.prerelease or semver.is_prerelease(written)
-    local deprecation = deprecations[(entry.id .. "@" .. written):lower()]
+    local deprecation = deprecations[key_of(entry.id, path, written)]
     local pkg = {
       id = entry.id,
       latest = semver.max(known.versions, include_prerelease),
@@ -346,6 +380,7 @@ function M.refresh(buf)
     vim.tbl_map(function(e)
       return e.id
     end, entries),
+    path,
     redraw
   )
   if not advisories then
@@ -359,21 +394,24 @@ function M.refresh(buf)
   local wanted = {}
   for _, entry in ipairs(entries) do
     local written = written_of(entry, central)
-    local key = written and exact(written) and (entry.id .. "@" .. written):lower()
+    local key, feed
+    if written and exact(written) then
+      key, feed = key_of(entry.id, path, written)
+    end
     if key and deprecations[key] == nil then
       deprecations[key] = true
-      table.insert(wanted, { id = entry.id, version = written, key = key })
+      table.insert(wanted, { id = entry.id, version = written, key = key, feed = feed })
     end
   end
   if #wanted == 0 then
     return
   end
-  local store, failed = deprecations, false
+  local store, unreachable = deprecations, {}
   fast.each_limited(wanted, config().fast_concurrency, function(w, done)
     registry.fetch(w.id, w.version, function(meta, err)
       if err then
         store[w.key] = nil
-        failed = true
+        unreachable[w.feed.name] = true
       else
         store[w.key] = meta and meta.deprecation or false
         if meta and meta.deprecation then
@@ -381,9 +419,9 @@ function M.refresh(buf)
         end
       end
       done()
-    end)
+    end, w.feed)
   end, function()
-    problem("network", failed and UNREACHABLE or nil)
+    report_unreachable(unreachable)
   end)
 end
 
@@ -545,7 +583,7 @@ function M.disable()
   end
 end
 
---- `:Nuget inline`. Turning it on asks nuget.org again, so it also retries after a failure.
+--- `:Nuget inline`. Turning it on asks the feeds again, so it also retries after a failure.
 function M.toggle()
   if M.is_enabled() then
     M.disable()
@@ -554,16 +592,17 @@ function M.toggle()
   M.enable()
   local why = fast.why_disabled(config())
   if why then
-    notify("Versions in project files: on, but nuget.org cannot be asked: " .. why, vim.log.levels.WARN)
+    notify("Versions in project files: on, but the feeds cannot be asked: " .. why, vim.log.levels.WARN)
   else
     notify("Versions in project files: on")
   end
 end
 
---- Forget what nuget.org said, so the next refresh asks again. Answers still on the way are
+--- Forget what the feeds said, so the next refresh asks again. Answers still on the way are
 --- kept by the tables they were asked for, not by the new ones.
 function M.clear_cache()
   versions_cache, waiting, advisories, deprecations, warned = {}, {}, nil, {}, {}
+  feeds.clear_cache()
 end
 
 ---------------------------------------------------------------------------
@@ -583,9 +622,9 @@ function M.entry_at(buf, row)
   return nil
 end
 
---- Every version of a package: nuget.org's, or else (a package only on private feeds, or
---- nuget.org not answering) what the feeds answer to `dotnet package search`, from the file's
---- folder so its nuget.config applies.
+--- Every version of a package: its feed's, or else (the feed cannot be told, does not let us in
+--- or does not answer) what the feeds answer to `dotnet package search`, from the file's folder
+--- so its nuget.config applies.
 ---@param id string
 ---@param path string
 ---@param include_prerelease boolean
@@ -610,8 +649,9 @@ local function versions_of(id, path, include_prerelease, cb)
   if not fast.enabled(config()) then
     return from_feeds()
   end
-  fetch_versions({ id }, function()
-    local known = versions_cache[id:lower()]
+  fetch_versions({ id }, path, function()
+    local key = key_of(id, path)
+    local known = key and versions_cache[key]
     if known and #known.versions > 0 then
       cb(semver.sort_desc(known.versions))
     else

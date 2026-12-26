@@ -19,7 +19,7 @@ local M = {}
 ---@field projects table<string, NugetProjectRef> direct references, by project path
 ---@field transitive table<string, string> transitive only: project path -> resolved version
 ---@field latest string? from the outdated report
----@field available string[]? every version a feed lists: nuget.org's flat container (unlisted ones
+---@field available string[]? every version a feed lists: its flat container (unlisted ones
 --- included) from the quick checks, or `dotnet package search` when `U` needed them
 ---@field vulnerabilities NugetVulnerability[]
 ---@field vulnerable_in table<string, true> projects whose resolved version is vulnerable
@@ -87,7 +87,7 @@ function M.apply(model, kind, report)
     end)
   end
 
-  -- A complete outdated report is authoritative: it drops the quick nuget.org guesses, including
+  -- A complete outdated report is authoritative: it drops the guesses of the quick checks, including
   -- those for packages it does not list (they are up to date as far as the feeds are concerned).
   -- A report with problems (a feed that could not be reached) may be missing packages, so the
   -- guesses stay and the report only adds to them.
@@ -160,8 +160,8 @@ function M.apply(model, kind, report)
   end
 end
 
---- A latest version learned from nuget.org before the outdated report; the report replaces it.
---- The versions nuget.org lists are kept either way: the outdated report names only the latest
+--- A latest version learned from the package's feed before the outdated report; the report replaces it.
+--- The versions the feed lists are kept either way: the outdated report names only the latest
 --- one, and an update kept within a limit needs the others.
 ---@param model NugetModel
 ---@param id string

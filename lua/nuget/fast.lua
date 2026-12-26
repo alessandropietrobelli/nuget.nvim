@@ -1,10 +1,11 @@
--- Quick answers from nuget.org while `dotnet list package` takes its time.
+-- Quick answers from the feeds while `dotnet list package` takes its time.
 --
 -- On a large solution `--outdated` and `--deprecated` take minutes: they ask every feed about
--- every package of every project. nuget.org answers the same questions in seconds: the flat
--- container lists a package's versions, the vulnerability index is what NuGet audit itself uses,
--- and a version's catalog entry says whether it is deprecated. The dotnet reports still run and
--- override these answers when they arrive; they are the only source for private feeds.
+-- every package of every project. Asking each package's own feed (feeds.lua) takes seconds: the
+-- flat container lists a package's versions, nuget.org's vulnerability index is what NuGet audit
+-- itself uses, and a version's metadata says whether it is deprecated. The dotnet reports still run
+-- and override these answers when they arrive; they are the only source for a package whose feed
+-- cannot be told or does not let us in.
 local semver = require("nuget.semver")
 
 local M = {}
@@ -15,19 +16,30 @@ M.vulnerability_index = "https://api.nuget.org/v3/vulnerabilities/index.json"
 local SEVERITY = { [0] = "Low", [1] = "Moderate", [2] = "High", [3] = "Critical" }
 
 --- GET a document. On failure `err` says why: "missing" when the server answered 404 (the package
---- or version is not there), "failed" for anything else (no curl, no network, a server error),
---- which is worth asking again later.
+--- or version is not there), "denied" when it wants other credentials (401, 403), "failed" for
+--- anything else (no curl, no network, a server error), which is worth asking again later.
 ---@param url string
----@param cb fun(body: string?, err: "missing"|"failed"|nil)
-function M.get(url, cb)
-  local cmd = { "curl", "-sL", "--compressed", "--max-time", "20", "-w", "\n%{http_code}", url }
-  local spawned = pcall(vim.system, cmd, { text = true }, function(result)
+---@param cb fun(body: string?, err: "missing"|"denied"|"failed"|nil)
+---@param auth string? "user:password" for this host; curl does not pass it on to another one
+function M.get(url, cb, auth)
+  local cmd = { "curl", "-sL", "--compressed", "--max-time", "20", "-w", "\n%{http_code}" }
+  local opts = { text = true }
+  if auth then
+    -- Through the standard input: the arguments of a process are visible to every other one
+    vim.list_extend(cmd, { "--config", "-" })
+    local escapes = { ["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+    opts.stdin = ('user = "%s"\n'):format((auth:gsub('[\\"\n\r\t]', escapes)))
+  end
+  table.insert(cmd, url)
+  local spawned = pcall(vim.system, cmd, opts, function(result)
     vim.schedule(function()
       local body, status = (result.stdout or ""):match("^(.*)\n(%d%d%d)$")
       if result.code ~= 0 or not status then
         return cb(nil, "failed")
       elseif status == "404" then
         return cb(nil, "missing")
+      elseif status == "401" or status == "403" then
+        return cb(nil, "denied")
       elseif not status:match("^2") then
         return cb(nil, "failed")
       end
@@ -44,7 +56,7 @@ end
 
 --- GET a JSON document, failing as `get` does; a body that is not JSON is "failed" too.
 ---@param url string
----@param cb fun(data: table?, err: "missing"|"failed"|nil)
+---@param cb fun(data: table?, err: "missing"|"denied"|"failed"|nil)
 local function get_json(url, cb)
   M.get(url, function(body, err)
     if not body then
@@ -60,8 +72,8 @@ local function get_json(url, cb)
 end
 M.get_json = get_json
 
---- Why nuget.org cannot answer the quick checks, or nil when it can: they must be on, curl must
---- be there, and nuget.org must be one of the sources.
+--- Why the quick checks cannot run, or nil when they can: they must be on, curl must be there,
+--- and nuget.org, which has the vulnerability database, must not be left out of `sources`.
 ---@param config NugetConfig
 ---@return string?
 function M.why_disabled(config)
@@ -80,7 +92,7 @@ function M.why_disabled(config)
   return nil
 end
 
---- Whether nuget.org can answer the quick checks (see why_disabled).
+--- Whether the quick checks can run (see why_disabled).
 ---@param config NugetConfig
 ---@return boolean
 function M.enabled(config)
@@ -126,23 +138,50 @@ function M.each_limited(items, limit, fn, on_done)
   }
 end
 
---- Latest version of each package on nuget.org, with every version it lists. Packages it does
---- not know are skipped; those it could not be asked about go to `opts.on_failed`.
+---@class NugetLatestOpts
+---@field prerelease boolean
+---@field concurrency integer
+---@field feed_of fun(id: string): NugetFeed? the feed to ask about a package, from `feeds.of`
+---@field on_failed fun(id: string)?
+
+--- Latest version of each package on its feed, with every version listed there. Packages without
+--- a feed are not asked about at all; those the feed does not have, or does not let us see, are
+--- skipped; those it could not be asked about go to `opts.on_failed`.
 ---@param ids string[]
----@param opts {prerelease: boolean, concurrency: integer, on_failed: fun(id: string)?}
+---@param opts NugetLatestOpts
 ---@param on_result fun(id: string, latest: string, versions: string[])
 ---@param on_done fun()
 ---@return {cancel: fun()}
 function M.latest(ids, opts, on_result, on_done)
-  return M.each_limited(ids, opts.concurrency, function(id, done)
-    get_json(M.flat_container .. id:lower() .. "/index.json", function(data, err)
-      local latest = data and data.versions and semver.max(data.versions, opts.prerelease)
+  local feeds = require("nuget.feeds")
+  ---@type {id: string, feed: NugetFeed}[]
+  local asked = {}
+  for _, id in ipairs(ids) do
+    local feed = opts.feed_of(id)
+    if feed then
+      table.insert(asked, { id = id, feed = feed })
+    end
+  end
+  return M.each_limited(asked, opts.concurrency, function(item, done)
+    local id, feed = item.id, item.feed
+    local function answer(data, err)
+      local versions = data and type(data.versions) == "table" and data.versions
+      local latest = versions and semver.max(versions, opts.prerelease)
       if latest then
-        on_result(id, latest, data.versions)
+        on_result(id, latest, versions)
       elseif err == "failed" and opts.on_failed then
         opts.on_failed(id)
       end
       done()
+    end
+    feeds.resource(feed, "packages", function(base, err)
+      if not base then
+        -- Later, as a request would: the feed's index may be known already
+        return vim.schedule(function()
+          answer(nil, err)
+        end)
+      end
+      feeds.get_json(feed, base .. id:lower() .. "/index.json", answer)
     end)
   end, on_done)
 end
