@@ -49,6 +49,7 @@ jobs:
           nvim --headless -u NONE --cmd "set runtimepath+=$GITHUB_WORKSPACE" \
             -c "lua for _, m in ipairs({
                   'nuget',
+                  'nuget.changes',
                   'nuget.cli',
                   'nuget.fast',
                   'nuget.health',

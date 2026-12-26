@@ -45,7 +45,8 @@ one referenced at different versions across projects, a deprecated one:
     `Directory.Build.props`, or as a `GlobalPackageReference`. The details pane says which, and
     changing a shared version asks first when it also affects projects you did not pick
 - **Details** — description, license, authors, release date, project site, dependencies for the
-    frameworks you target, advisories with links, deprecation with its suggested replacement
+    frameworks you target, advisories with links, deprecation with its suggested replacement; for a
+    package with a newer version, its release notes and the comparison on GitHub between the two versions
 - **In project files** — optionally, the latest version, vulnerabilities and deprecation at the
     end of each package line of a `.csproj`, `.fsproj`, `.vbproj` or `Directory.*.props` /
     `.targets`, and the package under the cursor updated right there
@@ -82,6 +83,10 @@ asks nuget.org directly, which answers in seconds:
 last word: it is the only way to see newer versions on private feeds. The
 header says when it is still at it.
 
+For the selected package, when it has an update, the details also read its
+release notes from nuget.org and, with `git ls-remote`, the tags of its GitHub
+repository. `details.fetch = false` turns both off.
+
 
 ==============================================================================
 2. Requirements                                           *nuget-requirements*
@@ -90,9 +95,10 @@ header says when it is still at it.
 - .NET SDK 8.0.200+ (`dotnet package search`)
 - `curl`, for the quick nuget.org checks and the details pane — optional, everything else works
     without it, just slower
+- `git`, to compare two versions on GitHub — optional
 - A Nerd Font for the default icons, or set your own (see `icons` below)
 
-`:checkhealth nuget` checks all of the above.
+`:checkhealth nuget` checks all of the above but the font.
 
 
 ==============================================================================
@@ -189,6 +195,12 @@ KEYS                                                        *nuget-usage-keys*
 
   o / O / a                           Open on nuget.org / the project
                                       site / the advisory
+
+  c                                   What changed in an installed
+                                      package's update: open the release
+                                      notes, or the comparison on GitHub
+                                      with the installed version (the
+                                      lowest, when projects differ)
 
   J / K                               Scroll the details
 
@@ -332,7 +344,8 @@ Defaults:
         debounce = 350,
       },
       details = {
-        -- Fetch description, license and dependencies from nuget.org (needs curl)
+        -- Fetch description, license, dependencies and release notes from nuget.org (needs curl),
+        -- and the tags to compare two versions from the package's GitHub repository (needs git)
         fetch = true,
       },
       window = {
@@ -422,6 +435,14 @@ shown in project files follow your colour scheme:
 - **Versions in project files come from nuget.org.** Packages only on private
     feeds show nothing there; `:Nuget update` and `:Nuget version` still work,
     from the feeds.
+- **Release notes** are for packages on nuget.org: the link the package gives,
+    or its GitHub releases page, or its notes on nuget.org. A package with none
+    of these shows nothing.
+- **Comparing versions** needs `git`, a GitHub repository (the package's
+    repository or project site), and tags there called after the version
+    (`1.2.3`, `v1.2.3`, `release-1.2.3`) or the package and the version
+    (`Azure.Core_1.2.3`). In a repository that numbers its releases apart from
+    its packages, a tag may be another release's.
 - **packages.config projects** are not supported, as `dotnet list package` does not read them.
 - **Where a version is written** is read from the files, not from an MSBuild evaluation:
     conditions on item groups are not decided, and imports other than the `Directory.Build.props`
@@ -456,7 +477,8 @@ nuget.nvim is an independent project. It is not affiliated with, endorsed or
 sponsored by Microsoft or the .NET Foundation, and it is not an official NuGet
 client. NuGet and .NET are trademarks of their respective owners, used here
 only to say what the plugin works with. Package data comes from the feeds you
-configure and from nuget.org’s public APIs.
+configure and from nuget.org’s public APIs; the tags used to compare two
+versions are read from the package’s GitHub repository.
 
 
 ==============================================================================

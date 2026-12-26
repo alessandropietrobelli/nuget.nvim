@@ -115,6 +115,7 @@ in the diff. Close the issue in the last line, as `Closes #41`.
 | `lua/nuget/model.lua` | merges the reports into one view per package: versions, latest, advisories, deprecation |
 | `lua/nuget/fast.lua` | the quick nuget.org checks: latest versions, vulnerability database, bounded concurrency |
 | `lua/nuget/registry.lua` | nuget.org metadata for the details pane (and deprecations) |
+| `lua/nuget/changes.lua` | links to what an update changes: release notes from the nuspec, comparison from the tags on GitHub |
 | `lua/nuget/semver.lua` | NuGet version ordering and version ranges |
 | `lua/nuget/ui/init.lua` | the window: state, loading, keys, actions |
 | `lua/nuget/ui/view.lua` | list and details content — pure, no window access |

@@ -1,4 +1,5 @@
 -- The package manager window: state, rendering, keymaps and actions.
+local changes = require("nuget.changes")
 local checklist = require("nuget.ui.checklist")
 local cli = require("nuget.cli")
 local fast = require("nuget.fast")
@@ -43,6 +44,9 @@ local SPINNER = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 ---@field rows NugetLine[]
 ---@field meta NugetMetadata?
 ---@field meta_key string?
+---@field changes NugetChanges? links to what the update of the selected package changes
+---@field changes_key string?
+---@field changes_state "loading"|"failed"|nil
 ---@field busy string?
 ---@field restore_id string?
 ---@field hint_project string?
@@ -217,7 +221,49 @@ local function current_item()
   return line and line.item
 end
 
-local function render_details()
+--- The installed package with a newer version an item stands for, if it is one.
+---@param item table?
+---@return NugetPackage?
+local function updatable(item)
+  local pkg = item and (item.kind == "search" and S.model.packages[item.result.id:lower()] or item.package)
+  return pkg and model.is_direct(pkg) and model.has_update(pkg) and pkg or nil
+end
+
+local render_details
+
+--- Look up what the update of the selected package changes, once the cursor rests on it: moving
+--- through the list should not start a request and a git process per package.
+---@param item table?
+local function load_changes(item)
+  local pkg = S.config.details.fetch and updatable(item) or nil
+  local from, to = pkg and model.update_base(pkg), pkg and pkg.latest
+  local key = pkg and ("%s@%s...%s"):format(pkg.id, from or "", to):lower() or nil
+  if key == S.changes_key then
+    return
+  end
+  S.changes_key = key
+  S.changes = pkg and changes.cached(pkg.id, from, to) or nil
+  S.changes_state = pkg and not S.changes and "loading" or nil
+  if not S.changes_state then
+    return
+  end
+  local function current()
+    return is_open() and S.changes_key == key
+  end
+  vim.defer_fn(function()
+    if not current() then
+      return
+    end
+    changes.fetch(pkg.id, from, to, function(found, failed)
+      if current() then
+        S.changes, S.changes_state = found, failed and "failed" or nil
+        render_details()
+      end
+    end)
+  end, 250)
+end
+
+function render_details()
   if not is_open() then
     return
   end
@@ -236,6 +282,7 @@ local function render_details()
       end)
     end
   end
+  load_changes(item)
   local width = vim.api.nvim_win_get_width(S.layout.details.win) - 1
   local lines = view.details(item, {
     model = S.model,
@@ -243,6 +290,7 @@ local function render_details()
     meta = S.meta or nil,
     meta_loading = S.meta == nil and key ~= nil and S.config.details.fetch,
     prerelease = S.prerelease,
+    changes = S.changes,
   }, width)
   layout.set(S.layout.details.buf, lines)
 end
@@ -1407,6 +1455,8 @@ end
 
 function actions.refresh()
   registry.clear_cache()
+  changes.clear_cache()
+  S.changes_key = nil
   -- The versions shown in project files are asked again too
   local inline = require("nuget.inline")
   if inline.is_enabled() then
@@ -1454,6 +1504,54 @@ function actions.open_advisory()
   end
 end
 
+--- Open the release notes of the selected package's update, or the comparison with the installed
+--- version (the lowest one, when projects differ); a choice when there are both.
+function actions.open_changes()
+  local item = current_item()
+  if not item then
+    return
+  elseif not S.config.details.fetch then
+    return notify("Release notes need `details.fetch`", vim.log.levels.WARN)
+  elseif not updatable(item) then
+    local pkg = S.model.packages[item_id():lower()]
+    local installed = pkg and model.is_direct(pkg)
+    return notify(item_id() .. (installed and " has no newer version" or " is not installed directly in any project"))
+  end
+  local found = S.changes or {}
+  local choices = {}
+  if found.notes_url then
+    table.insert(choices, { label = "Release notes", url = found.notes_url })
+  end
+  if found.compare_url then
+    table.insert(choices, { label = "Compare with the installed version", url = found.compare_url })
+  end
+  if #choices == 0 then
+    if S.changes_state == "loading" then
+      notify("Still looking for the release notes of " .. item_id())
+    elseif S.changes_state == "failed" then
+      notify("Could not look for the release notes of " .. item_id() .. ": press r to try again", vim.log.levels.WARN)
+    else
+      notify("No release notes found for " .. item_id(), vim.log.levels.WARN)
+    end
+  elseif #choices == 1 then
+    vim.ui.open(choices[1].url)
+    if S.changes_state == "failed" then
+      notify("Could not read the tags on GitHub to compare the versions (r to try again)")
+    end
+  else
+    vim.ui.select(choices, {
+      prompt = "What changed in " .. item_id(),
+      format_item = function(choice)
+        return choice.label
+      end,
+    }, function(choice)
+      if choice then
+        vim.ui.open(choice.url)
+      end
+    end)
+  end
+end
+
 function actions.help()
   local lines = {
     "Tabs        1-4 · <Tab> / <S-Tab>",
@@ -1472,6 +1570,7 @@ function actions.help()
     "p           include / exclude prerelease versions",
     "r           refresh",
     "o / O / a   open on nuget.org / project site / advisory",
+    "c           what changed: release notes / comparison of an update",
     "J / K       scroll the details down / up",
     "q / <Esc>   close",
   }
@@ -1575,6 +1674,7 @@ local function set_keymaps()
   map(list, "o", actions.open_gallery)
   map(list, "O", actions.open_project)
   map(list, "a", actions.open_advisory)
+  map(list, "c", actions.open_changes)
   map(list, "J", actions.scroll_details(1))
   map(list, "K", actions.scroll_details(-1))
 
