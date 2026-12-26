@@ -48,7 +48,7 @@ M.default_config = {
     debounce = 350,
   },
   details = {
-    -- Fetch description, license and dependencies from nuget.org (needs curl)
+    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl)
     fetch = true,
   },
   window = {

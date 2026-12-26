@@ -38,7 +38,8 @@ Serilog                      3.0.0, 2.10.0 ↑ 4.4.0 major · 2.12.0 minor ≠
   `Directory.Build.props`, or as a `GlobalPackageReference`. The details pane says which, and
   changing a shared version asks first when it also affects projects you did not pick
 - **Details** — description, license, authors, release date, project site, dependencies for the
-  frameworks you target, advisories with links, deprecation with its suggested replacement
+  frameworks you target, advisories with links, deprecation with its suggested replacement; for a
+  package with a newer version, its release notes and the comparison on GitHub between the two versions
 - **In project files** — optionally, the latest version, vulnerabilities and deprecation at the
   end of each package line of a `.csproj`, `.fsproj`, `.vbproj` or `Directory.*.props` /
   `.targets`, and the package under the cursor updated right there
@@ -75,6 +76,7 @@ only way to see newer versions on private feeds. The header says when it is stil
 - .NET SDK 8.0.200+ (`dotnet package search`)
 - `curl`, for the quick nuget.org checks and the details pane — optional, everything else works
   without it, just slower
+- `git`, to compare two versions on GitHub — optional
 - A Nerd Font for the default icons, or set your own (see `icons` below)
 
 `:checkhealth nuget` checks all of the above.
@@ -128,6 +130,7 @@ when there are several). Without one, the projects below the current directory a
 | `p` | Include / exclude prerelease versions |
 | `r` | Refresh |
 | `o` / `O` / `a` | Open on nuget.org / the project site / the advisory |
+| `c` | What changed: open the release notes of the newer version, or its comparison with the installed one on GitHub |
 | `J` / `K` | Scroll the details |
 | `?` | All keys |
 | `q` / `<Esc>` | Close |
@@ -254,7 +257,7 @@ require("nuget").setup({
     debounce = 350,
   },
   details = {
-    -- Fetch description, license and dependencies from nuget.org (needs curl)
+    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl)
     fetch = true,
   },
   window = {
@@ -315,6 +318,9 @@ files follow your colour scheme:
   on a large solution takes a couple of minutes.
 - **Versions in project files come from nuget.org.** Packages only on private feeds show nothing
   there; `:Nuget update` and `:Nuget version` still work, from the feeds.
+- **Comparing versions** needs the package to name a GitHub repository, and tags there called after
+  the version (`1.2.3`, `v1.2.3`, `release-1.2.3`) or the package and the version
+  (`Azure.Core_1.2.3`). Otherwise only the release notes are linked.
 - **`packages.config` projects** are not supported, as `dotnet list package` does not read them.
 - **Where a version is written** is read from the files, not from an MSBuild evaluation:
   conditions on item groups are not decided, and imports other than the `Directory.Build.props`

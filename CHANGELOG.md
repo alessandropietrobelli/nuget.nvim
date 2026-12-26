@@ -9,6 +9,13 @@ keys may land in a minor release; they will always be listed here.
 
 ## [Unreleased]
 
+### Added
+
+- For an installed package with a newer version, the details link its release
+  notes and, when its repository is on GitHub and both versions have a tag, the
+  comparison between them. `c` opens either
+  ([#4](https://github.com/alessandropietrobelli/nuget.nvim/issues/4)).
+
 ## [0.3.0] - 2026-11-14
 
 ### Added

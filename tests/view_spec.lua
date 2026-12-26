@@ -227,6 +227,18 @@ describe("details view", function()
     assert.matches("Version 13%.0%.4  2025%-09%-16", text)
   end)
 
+  it("links what an update changes", function()
+    local s = state("updates")
+    local item = { kind = "package", package = s.model.packages["newtonsoft.json"] }
+    assert.not_matches("Notes ", table.concat(texts(view.details(item, s, 80)), "\n"))
+    s.changes = { notes_url = "https://example.com/notes", compare_url = "https://example.com/compare" }
+    local lines = view.details(item, s, 80)
+    check_highlights(lines)
+    local text = table.concat(texts(lines), "\n")
+    assert.matches("Notes   https://example%.com/notes", text)
+    assert.matches("Compare https://example%.com/compare", text)
+  end)
+
   it("drops the frameworks rather than wrap a project row", function()
     local s = state("installed")
     local pkg = s.model.packages["newtonsoft.json"]

@@ -395,6 +395,96 @@ describe("window", function()
     assert.matches("updates.max_bump must be", warnings[1])
   end)
 
+  describe("release notes", function()
+    local changes = require("nuget.changes")
+    local registry = require("nuget.registry")
+    local fetch, metadata, open, select, notify, asked, opened, messages, answer
+
+    before_each(function()
+      fetch, metadata = changes.fetch, registry.fetch
+      open, select, notify = vim.ui.open, vim.ui.select, vim.notify
+      asked, opened, messages = {}, {}, {}
+      answer = { { notes_url = "https://example.com/notes" } }
+      changes.clear_cache()
+      registry.fetch = function(_, _, cb)
+        cb(nil)
+      end
+      changes.fetch = function(id, from, to, cb)
+        table.insert(asked, ("%s %s %s"):format(id, from, to))
+        cb(answer[1], answer[2])
+      end
+      vim.ui.open = function(url)
+        table.insert(opened, url)
+      end
+      ---@diagnostic disable-next-line: duplicate-set-field
+      vim.notify = function(msg)
+        table.insert(messages, msg)
+      end
+      require("nuget").setup({ solution = dir .. "/A.sln", fast = false })
+    end)
+
+    after_each(function()
+      changes.fetch, registry.fetch = fetch, metadata
+      vim.ui.open, vim.ui.select, vim.notify = open, select, notify
+    end)
+
+    local function settled()
+      require("nuget").open({ tab = "updates" })
+      wait_loaded()
+      assert.is_true(vim.wait(2000, function()
+        return #asked > 0
+      end, 10))
+    end
+
+    it("asks from the lowest installed version, and c opens the only link", function()
+      settled()
+      assert.equals("Newtonsoft.Json 12.0.1 13.0.4", asked[#asked])
+      ui.actions.open_changes()
+      assert.same({ "https://example.com/notes" }, opened)
+    end)
+
+    it("asks which one to open when there is a comparison too", function()
+      answer = { { notes_url = "https://example.com/notes", compare_url = "https://example.com/compare" } }
+      vim.ui.select = function(items, _, cb)
+        cb(items[2])
+      end
+      settled()
+      ui.actions.open_changes()
+      assert.same({ "https://example.com/compare" }, opened)
+    end)
+
+    it("does not ask for a package the cursor only passes over", function()
+      settled()
+      local s = ui.state()
+      asked = {}
+      for _, row in ipairs({ 2, 1, 2 }) do
+        vim.api.nvim_win_set_cursor(s.layout.list.win, { row, 0 })
+        vim.api.nvim_exec_autocmds("CursorMoved", { buffer = s.layout.list.buf })
+      end
+      assert.same({}, asked)
+      ui.actions.open_changes()
+      assert.matches("Still looking for the release notes of Serilog", messages[#messages])
+      vim.wait(600)
+      for _, a in ipairs(asked) do
+        assert.equals("Serilog 2.10.0 4.4.0", a)
+      end
+      assert.is_true(#asked > 0)
+    end)
+
+    it("says when the release notes could not be looked for, or there are none", function()
+      answer = { nil, true }
+      settled()
+      ui.actions.open_changes()
+      assert.matches("Could not look for the release notes of Newtonsoft%.Json", messages[#messages])
+      ui.close()
+      answer, asked = { {} }, {}
+      settled()
+      ui.actions.open_changes()
+      assert.matches("No release notes found", messages[#messages])
+      assert.same({}, opened)
+    end)
+  end)
+
   it("searches from the Browse tab", function()
     require("nuget").open({ query = "Serilog" })
     local s = wait_loaded()

@@ -363,9 +363,17 @@ function M.list(s, width)
   return b.lines
 end
 
+---@class NugetDetailsState
+---@field model NugetModel
+---@field icons table
+---@field meta NugetMetadata?
+---@field meta_loading boolean
+---@field prerelease boolean?
+---@field changes NugetChanges? links to what an update changes
+
 --- Details pane for a list item.
 ---@param item table?
----@param s {model: NugetModel, icons: table, meta: NugetMetadata?, meta_loading: boolean, prerelease: boolean?}
+---@param s NugetDetailsState
 ---@param width integer
 ---@return NugetLine[]
 function M.details(item, s, width)
@@ -505,6 +513,13 @@ function M.details(item, s, width)
   local url = (meta and meta.project_url) or (result and result.project_url)
   if url then
     b:add({ { "Project ", "NugetLabel" }, { url, "NugetUrl" } })
+  end
+  local changes = s.changes
+  if changes and changes.notes_url then
+    b:add({ { "Notes   ", "NugetLabel" }, { changes.notes_url, "NugetUrl" } })
+  end
+  if changes and changes.compare_url then
+    b:add({ { "Compare ", "NugetLabel" }, { changes.compare_url, "NugetUrl" } })
   end
   if meta and #meta.tags > 0 then
     b:add({ { "Tags    ", "NugetLabel" }, { table.concat(meta.tags, ", "), "NugetMuted" } })

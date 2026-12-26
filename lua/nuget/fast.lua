@@ -14,12 +14,12 @@ M.vulnerability_index = "https://api.nuget.org/v3/vulnerabilities/index.json"
 
 local SEVERITY = { [0] = "Low", [1] = "Moderate", [2] = "High", [3] = "Critical" }
 
---- GET a JSON document. On failure `err` says why: "missing" when the server answered 404 (the
---- package or version is not there), "failed" for anything else (no network, a timeout, a server
---- error, a body that is not JSON), which is worth asking again later.
+--- GET a document. On failure `err` says why: "missing" when the server answered 404 (the package
+--- or version is not there), "failed" for anything else (no network, a timeout, a server error),
+--- which is worth asking again later.
 ---@param url string
----@param cb fun(data: table?, err: "missing"|"failed"|nil)
-local function get_json(url, cb)
+---@param cb fun(body: string?, err: "missing"|"failed"|nil)
+function M.get(url, cb)
   local cmd = { "curl", "-sL", "--compressed", "--max-time", "20", "-w", "\n%{http_code}", url }
   vim.system(cmd, { text = true }, function(result)
     vim.schedule(function()
@@ -31,13 +31,25 @@ local function get_json(url, cb)
       elseif not status:match("^2") then
         return cb(nil, "failed")
       end
-      local ok, data = pcall(vim.json.decode, body, { luanil = { object = true, array = true } })
-      if ok and type(data) == "table" then
-        cb(data)
-      else
-        cb(nil, "failed")
-      end
+      cb(body)
     end)
+  end)
+end
+
+--- GET a JSON document, failing as `get` does; a body that is not JSON is "failed" too.
+---@param url string
+---@param cb fun(data: table?, err: "missing"|"failed"|nil)
+local function get_json(url, cb)
+  M.get(url, function(body, err)
+    if not body then
+      return cb(nil, err)
+    end
+    local ok, data = pcall(vim.json.decode, body, { luanil = { object = true, array = true } })
+    if ok and type(data) == "table" then
+      cb(data)
+    else
+      cb(nil, "failed")
+    end
   end)
 end
 M.get_json = get_json
