@@ -671,6 +671,23 @@ describe("window", function()
       end
     end)
 
+    it("starts waiting again for a package the cursor comes back to", function()
+      settled()
+      -- Requests of the loading itself may still be on their way
+      vim.wait(300)
+      asked = {}
+      move(2)
+      vim.wait(150)
+      move(1)
+      move(2)
+      vim.wait(150)
+      assert.same({}, asked)
+      assert.is_true(vim.wait(2000, function()
+        return #asked > 0
+      end, 10))
+      assert.same({ "Serilog 2.10.0 4.4.0" }, asked)
+    end)
+
     it("drops an answer for a package the cursor has left", function()
       local pending = {}
       changes.fetch = function(id, _, _, cb)

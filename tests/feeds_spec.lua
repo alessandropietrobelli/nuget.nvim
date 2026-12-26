@@ -333,7 +333,7 @@ describe("credentials", function()
     assert.is_nil(list[2].auth)
     local get, sent = fast.get, nil
     fast.get = function(_, _, auth)
-      sent = auth
+      sent = auth or "none"
     end
     for url, expected in pairs({
       ["https://a.example/x"] = true,
@@ -343,9 +343,8 @@ describe("credentials", function()
       ["https://a.example.evil/x"] = false,
       ["https://a.example@evil/x"] = false,
     }) do
-      sent = nil
       feeds.get(list[1], url, function() end)
-      assert.equals(expected, sent ~= nil, url)
+      assert.equals(expected and "me:x" or "none", sent, url)
     end
     fast.get = get
   end)

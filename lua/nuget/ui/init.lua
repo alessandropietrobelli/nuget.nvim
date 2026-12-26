@@ -47,6 +47,7 @@ local SPINNER = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 ---@field meta_key string?
 ---@field changes NugetChanges? links to what the update of the selected package changes
 ---@field changes_key string?
+---@field changes_request table? the latest wait or request for them
 ---@field changes_state "loading"|"failed"|nil
 ---@field changes_why string? why the release notes were not looked up
 ---@field meta_why string? why there is no metadata
@@ -287,8 +288,11 @@ local function load_changes(item)
   if not S.changes_state then
     return
   end
+  -- Not the key: the cursor may have left and come back, and the wait starts again then
+  local request = {}
+  S.changes_request = request
   local function current()
-    return is_open() and S.changes_key == key
+    return is_open() and S.changes_key == key and S.changes_request == request
   end
   vim.defer_fn(function()
     if not current() then
