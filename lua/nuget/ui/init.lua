@@ -3,6 +3,7 @@ local changes = require("nuget.changes")
 local checklist = require("nuget.ui.checklist")
 local cli = require("nuget.cli")
 local fast = require("nuget.fast")
+local feeds = require("nuget.feeds")
 local layout = require("nuget.ui.layout")
 local model = require("nuget.model")
 local plan = require("nuget.plan")
@@ -46,7 +47,10 @@ local SPINNER = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 ---@field meta_key string?
 ---@field changes NugetChanges? links to what the update of the selected package changes
 ---@field changes_key string?
+---@field changes_request table? the latest wait or request for them
 ---@field changes_state "loading"|"failed"|nil
+---@field changes_why string? why the release notes were not looked up
+---@field meta_why string? why there is no metadata
 ---@field busy string?
 ---@field restore_id string?
 ---@field hint_project string?
@@ -175,7 +179,8 @@ local function render_header()
     if #what > 0 then
       status = { spinner() .. " checking " .. table.concat(what, ", "), "NugetBusy" }
     else
-      -- Only the dotnet report is left: it adds private feeds and confirms the rest
+      -- Only the dotnet report is left: it adds the feeds that cannot be asked directly
+      -- and confirms the rest
       status = { spinner() .. " verifying versions with dotnet", "NugetMuted" }
     end
   end
@@ -229,6 +234,41 @@ local function updatable(item)
   return pkg and model.is_direct(pkg) and model.has_update(pkg) and pkg or nil
 end
 
+--- The folder whose nuget.config says where an installed package comes from: that of the first
+--- project using it, or else of what the window shows.
+---@param pkg NugetPackage?
+---@return string
+local function folder_of(pkg)
+  local projects = pkg and vim.tbl_keys(next(pkg.projects) and pkg.projects or pkg.transitive) or {}
+  table.sort(projects)
+  local path = projects[1] or S.target.path or (S.target.projects or {})[1]
+  return path and vim.fs.dirname(path) or vim.fn.getcwd()
+end
+
+--- The feed to ask about an installed package; nil when it cannot be told.
+---@param pkg NugetPackage
+---@return NugetFeed? feed, NugetNoFeed? why
+local function feed_of(pkg)
+  return feeds.of(pkg.id, folder_of(pkg), S.config.sources)
+end
+
+--- The feed to ask about the package of a line. A search result names the feed it was found on.
+---@param item table?
+---@return NugetFeed? feed, NugetNoFeed? why
+local function item_feed(item)
+  if not item then
+    return nil, "unknown"
+  elseif item.kind ~= "search" then
+    return feed_of(item.package)
+  end
+  local folder = folder_of(nil)
+  local named = feeds.named(item.result.source or "", folder, S.config.sources)
+  if named then
+    return named
+  end
+  return feeds.of(item.result.id, folder, S.config.sources)
+end
+
 local render_details
 
 --- Look up what the update of the selected package changes, once the cursor rests on it: moving
@@ -242,24 +282,30 @@ local function load_changes(item)
     return
   end
   S.changes_key = key
-  S.changes = pkg and changes.cached(pkg.id, from, to) or nil
+  S.changes = pkg and changes.cached(pkg.id, from, to, (feed_of(pkg))) or nil
+  S.changes_why = nil
   S.changes_state = pkg and not S.changes and "loading" or nil
   if not S.changes_state then
     return
   end
+  -- Not the key: the cursor may have left and come back, and the wait starts again then
+  local request = {}
+  S.changes_request = request
   local function current()
-    return is_open() and S.changes_key == key
+    return is_open() and S.changes_key == key and S.changes_request == request
   end
   vim.defer_fn(function()
     if not current() then
       return
     end
-    changes.fetch(pkg.id, from, to, function(found, failed)
+    local feed, no_feed = feed_of(pkg)
+    changes.fetch(pkg.id, from, to, function(found, failed, why)
       if current() then
         S.changes, S.changes_state = found, failed and "failed" or nil
+        S.changes_why = why and feeds.explain(no_feed or why, feed) or nil
         render_details()
       end
-    end)
+    end, feed)
   end, 250)
 end
 
@@ -272,14 +318,16 @@ function render_details()
   local key = id and version and (id .. "@" .. version):lower()
   if key ~= S.meta_key then
     S.meta_key = key
-    S.meta = nil
+    S.meta, S.meta_why = nil, nil
     if key and S.config.details.fetch then
-      registry.fetch(id, version, function(meta)
+      local feed, no_feed = item_feed(item)
+      registry.fetch(id, version, function(meta, _, why)
         if is_open() and S.meta_key == key then
           S.meta = meta or false
+          S.meta_why = why and feeds.explain(no_feed or why, feed) or nil
           render_details()
         end
-      end)
+      end, feed)
     end
   end
   load_changes(item)
@@ -291,6 +339,7 @@ function render_details()
     meta_loading = S.meta == nil and key ~= nil and S.config.details.fetch,
     prerelease = S.prerelease,
     changes = S.changes,
+    no_details = S.meta_why,
   }, width)
   layout.set(S.layout.details.buf, lines)
 end
@@ -392,7 +441,7 @@ local function render_soon()
   end, 150)
 end
 
---- nuget.org quick checks over the packages of the plain report: latest versions,
+--- Quick checks over the packages of the plain report, each on its feed: latest versions,
 --- vulnerabilities of every resolved version (direct and transitive), deprecations.
 ---@param generation integer
 ---@param m NugetModel the model being filled
@@ -417,7 +466,27 @@ local function quick_checks(generation, m, on_complete)
   S.loading.fast_latest = true
   table.insert(
     S.cancels,
-    fast.latest(ids, { prerelease = S.prerelease, concurrency = concurrency }, function(id, latest, versions)
+    fast.latest(ids, {
+      prerelease = S.prerelease,
+      concurrency = concurrency,
+      feed_of = function(id)
+        local feed = feed_of(m.packages[id:lower()])
+        if not feed then
+          m.unchecked = m.unchecked + 1
+        end
+        return feed
+      end,
+      on_failed = function(id, err)
+        if not current() then
+          return
+        end
+        m.unchecked = m.unchecked + 1
+        if err == "failed" then
+          local feed = feed_of(m.packages[id:lower()])
+          report_problems({ (feed and feed.label or "A feed") .. " could not be reached: r to try again" })
+        end
+      end,
+    }, function(id, latest, versions)
       if current() then
         model.hint_latest(m, id, latest, versions)
         render_soon()
@@ -458,7 +527,10 @@ local function quick_checks(generation, m, on_complete)
   local versions = {}
   for _, pkg in ipairs(direct) do
     for _, v in ipairs(model.versions(pkg)) do
-      table.insert(versions, { id = pkg.id, version = v })
+      local feed = feed_of(pkg)
+      if feed then
+        table.insert(versions, { id = pkg.id, version = v, feed = feed })
+      end
     end
   end
   S.loading.fast_deprecated = true
@@ -471,7 +543,7 @@ local function quick_checks(generation, m, on_complete)
           render_soon()
         end
         done()
-      end)
+      end, entry.feed)
     end, function()
       if current() then
         m.loaded.deprecated = true
@@ -485,7 +557,7 @@ local function quick_checks(generation, m, on_complete)
 end
 
 --- (Re)load everything. The package list comes first (with transitive packages, which costs
---- little and lets vulnerabilities be checked everywhere); quick nuget.org checks follow it,
+--- little and lets vulnerabilities be checked everywhere); the quick checks follow it,
 --- while the slow dotnet reports run in the background and have the last word.
 local function load()
   kill_jobs()
@@ -1031,7 +1103,8 @@ local function update_entries(pkg, safe)
 end
 
 --- Ask how to make a major update of `pkg`: to the latest version, or to `safe`, the highest on
---- the same major. Without the versions to find it (a private feed), to one picked from the list.
+--- the same major. Without the versions to find it (a feed that cannot
+--- be asked directly), to one picked from the list.
 local function choose_update(pkg, safe)
   local entries = update_entries(pkg, safe)
   if not safe then
@@ -1260,10 +1333,9 @@ local function fetch_for_update(items, fn, done)
   table.insert(S.cancels, handle)
 end
 
---- The versions chosen from the full list of a package, under a limit, that nuget.org says were
+--- The versions chosen from the full list of a package, under a limit, that its feed says were
 --- unlisted are taken out of it, and the plans made again, until none is: the flat container of
---- the quick checks lists unlisted versions too. A version nuget.org does not know (another
---- feed's) is kept.
+--- the quick checks lists unlisted versions too. A version the feed says nothing about is kept.
 ---@param targets NugetPackage[]
 ---@param checked table<string, true> id@version already asked about
 ---@param done fun()
@@ -1293,7 +1365,7 @@ local function drop_unlisted(targets, checked, done)
         dropped = true
       end
       next_one()
-    end)
+    end, (feed_of(c.pkg)))
   end, function()
     if dropped then
       return drop_unlisted(targets, checked, done)
@@ -1312,7 +1384,7 @@ function actions.update_all()
   end, list)
   local targets = #marked > 0 and marked or list
   if #targets == 0 then
-    notify(checking_updates() and "Still checking for updates…" or "Everything is up to date")
+    notify(checking_updates() and "Still checking for updates…" or view.no_updates(S.model))
     return
   end
   local function finish()
@@ -1322,14 +1394,14 @@ function actions.update_all()
     confirm_update_all(targets)
   end
   local function verify()
-    -- Only nuget.org's flat container lists unlisted versions; `dotnet package search` does not
+    -- Only the flat container of a feed lists unlisted versions; `dotnet package search` does not
     if S.max_bump == "major" or not fast.enabled(S.config) then
       return finish()
     end
     drop_unlisted(targets, {}, finish)
   end
-  -- Under a limit, a package whose versions were never listed (a private feed, or the quick
-  -- checks turned off) and whose latest is beyond it needs its versions first
+  -- Under a limit, a package whose versions were never listed (a feed that does not answer, or the
+  -- quick checks turned off) and whose latest is beyond it needs its versions first
   local missing = vim.tbl_filter(function(pkg)
     local _, why = model.update_plan(pkg, S.max_bump, S.prerelease)
     return why == "versions"
@@ -1456,6 +1528,7 @@ end
 function actions.refresh()
   registry.clear_cache()
   changes.clear_cache()
+  feeds.clear_cache()
   S.changes_key = nil
   -- The versions shown in project files are asked again too
   local inline = require("nuget.inline")
@@ -1479,9 +1552,16 @@ end
 
 function actions.open_gallery()
   local id = item_id()
-  if id then
-    vim.ui.open(registry.gallery_url(id))
+  if not id then
+    return
   end
+  local feed, why = item_feed(current_item())
+  if not feed then
+    return notify(("%s may not be on nuget.org. %s"):format(id, feeds.explain(why)), vim.log.levels.WARN)
+  elseif not feed.nuget_org then
+    return notify(("%s comes from %s, not from nuget.org"):format(id, feed.label), vim.log.levels.WARN)
+  end
+  vim.ui.open(registry.gallery_url(id))
 end
 
 function actions.open_project()
@@ -1530,6 +1610,8 @@ function actions.open_changes()
       notify("Still looking for the release notes of " .. item_id())
     elseif S.changes_state == "failed" then
       notify("Could not look for the release notes of " .. item_id() .. ": press r to try again", vim.log.levels.WARN)
+    elseif S.changes_why then
+      notify(("No release notes for %s. %s"):format(item_id(), S.changes_why), vim.log.levels.WARN)
     else
       notify("No release notes found for " .. item_id(), vim.log.levels.WARN)
     end

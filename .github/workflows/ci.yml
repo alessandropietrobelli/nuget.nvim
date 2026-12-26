@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        neovim: [stable, nightly]
+        neovim: [v0.10.4, stable, nightly]
     steps:
       - uses: actions/checkout@v4
       - uses: rhysd/action-setup-vim@v1
@@ -52,6 +52,7 @@ jobs:
                   'nuget.changes',
                   'nuget.cli',
                   'nuget.fast',
+                  'nuget.feeds',
                   'nuget.health',
                   'nuget.model',
                   'nuget.plan',

@@ -269,7 +269,7 @@ function M.list(s, width)
   if #list == 0 then
     local empty = {
       installed = "No packages",
-      updates = "Everything is up to date",
+      updates = M.no_updates(s.model),
       consolidate = "Every package has a single version",
     }
     if waiting then
@@ -363,6 +363,17 @@ function M.list(s, width)
   return b.lines
 end
 
+--- What an empty list of updates says. Packages no feed answered about are only known to be up to
+--- date once the dotnet report is in.
+---@param m NugetModel
+---@return string
+function M.no_updates(m)
+  if m.loaded.outdated or (m.unchecked or 0) == 0 then
+    return "Everything is up to date"
+  end
+  return ("No updates found; %d package%s could not be checked"):format(m.unchecked, m.unchecked == 1 and "" or "s")
+end
+
 ---@class NugetDetailsState
 ---@field model NugetModel
 ---@field icons table
@@ -370,6 +381,7 @@ end
 ---@field meta_loading boolean
 ---@field prerelease boolean?
 ---@field changes NugetChanges? links to what an update changes
+---@field no_details string? why there is no metadata
 
 --- Details pane for a list item.
 ---@param item table?
@@ -532,6 +544,10 @@ function M.details(item, s, width)
   elseif s.meta_loading then
     b:blank()
     b:add({ { "Loading details…", "NugetMuted" } })
+  end
+  if s.no_details then
+    b:blank()
+    b:wrap(s.no_details, width, "NugetMuted")
   end
 
   if meta and #meta.dependencies > 0 then

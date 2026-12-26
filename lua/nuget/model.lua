@@ -19,7 +19,7 @@ local M = {}
 ---@field projects table<string, NugetProjectRef> direct references, by project path
 ---@field transitive table<string, string> transitive only: project path -> resolved version
 ---@field latest string? from the outdated report
----@field available string[]? every version a feed lists: nuget.org's flat container (unlisted ones
+---@field available string[]? every version a feed lists: its flat container (unlisted ones
 --- included) from the quick checks, or `dotnet package search` when `U` needed them
 ---@field vulnerabilities NugetVulnerability[]
 ---@field vulnerable_in table<string, true> projects whose resolved version is vulnerable
@@ -30,12 +30,13 @@ local M = {}
 ---@field packages table<string, NugetPackage> by lower-case id
 ---@field projects string[] every project of the target, sorted by name
 ---@field loaded table<NugetListKind, boolean>
+---@field unchecked integer packages whose feed gave the quick checks no answer about newer versions
 
 local SEVERITY_RANK = { low = 1, moderate = 2, high = 3, critical = 4 }
 
 ---@return NugetModel
 function M.new()
-  return { packages = {}, projects = {}, loaded = {} }
+  return { packages = {}, projects = {}, loaded = {}, unchecked = 0 }
 end
 
 ---@param model NugetModel
@@ -87,7 +88,7 @@ function M.apply(model, kind, report)
     end)
   end
 
-  -- A complete outdated report is authoritative: it drops the quick nuget.org guesses, including
+  -- A complete outdated report is authoritative: it drops the guesses of the quick checks, including
   -- those for packages it does not list (they are up to date as far as the feeds are concerned).
   -- A report with problems (a feed that could not be reached) may be missing packages, so the
   -- guesses stay and the report only adds to them.
@@ -160,8 +161,8 @@ function M.apply(model, kind, report)
   end
 end
 
---- A latest version learned from nuget.org before the outdated report; the report replaces it.
---- The versions nuget.org lists are kept either way: the outdated report names only the latest
+--- A latest version learned from the package's feed before the outdated report; the report replaces it.
+--- The versions the feed lists are kept either way: the outdated report names only the latest
 --- one, and an update kept within a limit needs the others.
 ---@param model NugetModel
 ---@param id string
@@ -339,7 +340,7 @@ end
 ---
 --- A project whose version cannot be read goes to the latest version when there is no limit, and
 --- is left out under one. Nothing is planned when the answer is unknown, and the second value
---- says why: "versions" when they were never listed (a private feed, before they are fetched),
+--- says why: "versions" when they were never listed (a feed that cannot be asked directly),
 --- "unreadable" when no project's version can be read under a limit.
 ---@param pkg NugetPackage
 ---@param max_bump NugetBump

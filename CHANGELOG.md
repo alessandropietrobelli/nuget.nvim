@@ -15,9 +15,28 @@ keys may land in a minor release; they will always be listed here.
   notes and, when its repository is on GitHub and both versions have a tag, the
   comparison between them (this needs `git`). `c` opens either
   ([#4](https://github.com/alessandropietrobelli/nuget.nvim/issues/4)).
+- Packages from private feeds get details, release notes and quick update checks
+  too, in the window and in project files: each package is asked about on the
+  feed it comes from. Feeds that need no credentials work, and those with a
+  clear-text password or an environment variable in `packageSourceCredentials`;
+  credential providers (Azure Artifacts) do not. Project files only use the
+  credentials in your own `NuGet.Config`, not those in a repository's.
+  `:checkhealth nuget` says which feeds are asked and why the others are not
+  ([#3](https://github.com/alessandropietrobelli/nuget.nvim/issues/3)).
+
+### Changed
+
+- With several feeds configured, a package that was never restored and has no
+  `packageSourceMapping` is not asked about directly: newer versions come
+  from `dotnet`, and the details say why there is nothing else.
+- `o` opens nuget.org only for packages that come from there, and says so for the
+  others.
 
 ### Fixed
 
+- The ids of packages from private feeds are no longer sent to nuget.org by the
+  quick checks, the details pane and the versions in project files
+  ([#3](https://github.com/alessandropietrobelli/nuget.nvim/issues/3)).
 - Without `curl`, selecting a package no longer raises an error.
 
 ## [0.3.0] - 2026-11-14

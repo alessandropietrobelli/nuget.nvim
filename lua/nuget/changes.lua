@@ -4,7 +4,7 @@
 -- The nuspec is read rather than the catalog entry registry.lua uses, which rarely has the
 -- repository. Tags come from `git ls-remote`, which does not count against the rate limit of
 -- GitHub's API.
-local fast = require("nuget.fast")
+local feeds = require("nuget.feeds")
 local registry = require("nuget.registry")
 local semver = require("nuget.semver")
 
@@ -159,27 +159,33 @@ local function fetch_tags(repo, cb)
   end
 end
 
-local function key_of(id, from, to)
-  return ("%s@%s...%s"):format(id, from or "", to):lower()
+local function key_of(id, from, to, feed)
+  return feeds.key(feed) .. ("%s@%s...%s"):format(id, from or "", to):lower()
 end
 
 --- The answer `fetch` already has, if any.
 ---@param id string
 ---@param from string?
 ---@param to string
+---@param feed NugetFeed?
 ---@return NugetChanges?
-function M.cached(id, from, to)
-  return cache[key_of(id, from, to)]
+function M.cached(id, from, to, feed)
+  return feed and cache[key_of(id, from, to, feed)] or nil
 end
 
 --- Links to what changed in `id` from one version to another. `failed` says something could not
---- be reached: what was found is still given, and the next call asks again.
+--- be reached: what was found is still given, and the next call asks again. `why` says that
+--- nothing was looked up, because the feed is not known or does not let us in.
 ---@param id string
 ---@param from string? nil when the installed version cannot be read: then nothing is compared
 ---@param to string
----@param cb fun(changes: NugetChanges?, failed: boolean?)
-function M.fetch(id, from, to, cb)
-  local key = key_of(id, from, to)
+---@param cb fun(changes: NugetChanges?, failed: boolean?, why: "unknown"|"denied"|nil)
+---@param feed NugetFeed? the package's, from `feeds.of`; without it nothing is asked
+function M.fetch(id, from, to, cb, feed)
+  if not feed then
+    return cb(nil, false, "unknown")
+  end
+  local key = key_of(id, from, to, feed)
   if cache[key] then
     return cb(cache[key])
   end
@@ -188,32 +194,36 @@ function M.fetch(id, from, to, cb)
     return
   end
   waiting[key] = { cb }
-  local function done(changes, failed)
-    if not failed then
-      cache[key] = changes
+  -- A refresh meanwhile starts new tables: this answer stays with the old ones
+  local store, queue = cache, waiting
+  local function done(changes, failed, why)
+    if not failed and not why then
+      store[key] = changes
     end
-    local cbs = waiting[key] or {}
-    waiting[key] = nil
+    local cbs = queue[key] or {}
+    queue[key] = nil
     for _, fn in ipairs(cbs) do
-      fn(changes, failed)
+      fn(changes, failed, why)
     end
   end
 
   local name, version = id:lower(), to:gsub("%+.*$", ""):lower()
-  fast.get(("%s%s/%s/%s.nuspec"):format(fast.flat_container, name, version, name), function(text, err)
+  local function read(text, err)
     if not text then
-      return done(err == "missing" and {} or nil, err ~= "missing")
+      return done(err == "missing" and {} or nil, err == "failed", err == "denied" and "denied" or nil)
     elseif not text:find("<package[%s>]") then
-      -- A proxy or a login page answering for nuget.org
+      -- A proxy or a login page answering for the feed
       return done(nil, true)
     end
     local nuspec = M.parse_nuspec(text)
     local repo = nuspec.repository
+    -- Only nuget.org has a page to read the notes on
+    local gallery = nuspec.notes and feed.nuget_org and registry.gallery_url(id, version)
     local changes = {
-      notes_url = only_link(nuspec.notes) or (repo and repo .. "/releases") or (nuspec.notes and registry.gallery_url(
-        id,
-        version
-      ) .. "#releasenotes-body-tab") or nil,
+      notes_url = only_link(nuspec.notes)
+        or (repo and repo .. "/releases")
+        or (gallery and gallery .. "#releasenotes-body-tab")
+        or nil,
     }
     if not repo or not from then
       return done(changes)
@@ -227,11 +237,17 @@ function M.fetch(id, from, to, cb)
       end
       done(changes, tags == nil)
     end)
+  end
+  feeds.resource(feed, "packages", function(base, err)
+    if not base then
+      return read(nil, err)
+    end
+    feeds.get(feed, ("%s%s/%s/%s.nuspec"):format(base, name, version, name), read)
   end)
 end
 
 function M.clear_cache()
-  cache, tags_cache = {}, {}
+  cache, waiting, tags_cache = {}, {}, {}
 end
 
 return M

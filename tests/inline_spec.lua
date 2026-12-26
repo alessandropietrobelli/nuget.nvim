@@ -1,6 +1,7 @@
 -- Versions shown inside project files, against a fake nuget.org.
 local cli = require("nuget.cli")
 local fast = require("nuget.fast")
+local feeds = require("nuget.feeds")
 local inline = require("nuget.inline")
 local registry = require("nuget.registry")
 local solution = require("nuget.solution")
@@ -37,6 +38,10 @@ describe("versions in project files", function()
   -- Package lists asked for, and answers still on the way
   local latest_calls, inflight
   local feeds_asked
+  -- Packages whose feed cannot be told
+  local unknown_feed
+  -- What was asked, and to which feed
+  local routed, private
 
   before_each(function()
     dir = vim.fn.tempname()
@@ -51,6 +56,7 @@ describe("versions in project files", function()
       advisories = fast.advisories,
       fetch = registry.fetch,
       versions = cli.versions,
+      feed_of = feeds.of,
       select = vim.ui.select,
       notify = vim.notify,
     }
@@ -69,12 +75,15 @@ describe("versions in project files", function()
     end
     fast.latest = function(ids, opts, on_result, on_done)
       table.insert(latest_calls, vim.list_slice(ids))
+      for _, id in ipairs(ids) do
+        table.insert(routed, { what = "latest", id = id, feed = opts.feed_of(id) })
+      end
       answer(function()
         for _, id in ipairs(ids) do
           local versions = VERSIONS[id:lower()]
           if net.offline then
             if opts.on_failed then
-              opts.on_failed(id)
+              opts.on_failed(id, net.refused and "denied" or "failed")
             end
           elseif versions then
             on_result(id, versions[#versions], versions)
@@ -92,8 +101,19 @@ describe("versions in project files", function()
         cb({ ["newtonsoft.json"] = { { url = "https://advisory", severity = "High", versions = "[12.0.0, 12.0.3)" } } })
       end)
     end
+    unknown_feed, routed, private = {}, {}, nil
+    ---@diagnostic disable-next-line: duplicate-set-field
+    feeds.of = function(id, folder, _, own_only)
+      assert(own_only, "only the user's own credentials, whatever file is opened")
+      table.insert(routed, { what = "folder", folder = folder })
+      if private and id == "Serilog" then
+        return private
+      end
+      return not unknown_feed[id] and feeds.nuget_org or nil
+    end
     registry.clear_cache()
-    registry.fetch = function(id, version, cb)
+    registry.fetch = function(id, version, cb, feed)
+      table.insert(routed, { what = "metadata", id = id, feed = feed })
       answer(function()
         if net.offline then
           return cb(nil, true)
@@ -126,6 +146,7 @@ describe("versions in project files", function()
     fast.enabled, fast.why_disabled = saved.enabled, saved.why_disabled
     fast.latest, fast.advisories = saved.latest, saved.advisories
     registry.fetch, cli.versions = saved.fetch, saved.versions
+    feeds.of = saved.feed_of
     vim.ui.select, vim.notify = saved.select, saved.notify
     vim.cmd("silent! %bwipeout!")
     vim.fn.delete(dir, "rf")
@@ -498,6 +519,58 @@ describe("versions in project files", function()
     assert.matches('"9%.0%.0"', line(buf, 12))
   end)
 
+  it("asks a private feed, and nobody else, about its packages", function()
+    private = { name = "p", label = "p", url = "https://feed.example.com/i.json", remote = true, nuget_org = false }
+    open("Api.csproj", PROJECT)
+    wait_for(function()
+      return #latest_calls > 0 and inflight == 0
+    end, "answered")
+    local seen = {}
+    for _, r in ipairs(routed) do
+      if r.what == "folder" then
+        assert.equals(vim.uv.fs_realpath(dir), vim.uv.fs_realpath(r.folder))
+      else
+        assert.equals(r.id == "Serilog" and private or feeds.nuget_org, r.feed)
+        seen[r.what .. r.id] = true
+      end
+    end
+    assert.is_true(seen.latestSerilog and seen.metadataSerilog)
+  end)
+
+  it("says once that a feed refused the credentials, and asks again with others", function()
+    private =
+      { name = "p", label = "p", url = "https://f.example.com/i", auth = "me:old", remote = true, nuget_org = false }
+    net.offline, net.refused = true, true
+    local buf = open("Api.csproj", PROJECT)
+    wait_for(function()
+      return said("p refused its credentials")
+    end, "said")
+    private = vim.tbl_extend("force", private, { auth = "me:new" })
+    net.offline, net.refused, latest_calls = false, false, {}
+    inline.refresh(buf)
+    wait_for(function()
+      return #latest_calls > 0
+    end, "asked again")
+    assert.is_true(vim.tbl_contains(latest_calls[1], "Serilog"))
+  end)
+
+  it("asks nothing about a package whose feed cannot be told, until it can", function()
+    unknown_feed.Serilog, unknown_feed["Newtonsoft.Json"] = true, true
+    local buf = open("Api.csproj", PROJECT)
+    wait_for(function()
+      return #latest_calls > 0 and inflight == 0
+    end, "answered")
+    for _, ids in ipairs(latest_calls) do
+      assert.is_false(vim.tbl_contains(ids, "Serilog") or vim.tbl_contains(ids, "Newtonsoft.Json"))
+    end
+    assert.is_nil(shown(buf)[3])
+    unknown_feed = {}
+    inline.refresh(buf)
+    wait_for(function()
+      return shown(buf)[3] ~= nil
+    end, "shown once the feed is known")
+  end)
+
   it("asks the feeds when the quick checks are off", function()
     fast.enabled = function()
       return false
@@ -601,7 +674,7 @@ describe("versions in project files", function()
     end
     inline.toggle()
     assert.is_true(inline.is_enabled())
-    assert.is_true(said("nuget%.org cannot be asked: curl is not installed"))
+    assert.is_true(said("the feeds cannot be asked: curl is not installed"))
   end)
 
   it("routes :Nuget update, version and inline, and still searches for a package named after them", function()

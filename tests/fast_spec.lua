@@ -193,8 +193,8 @@ describe("nuget.org requests", function()
   local function serve(responses)
     calls = {}
     ---@diagnostic disable-next-line: duplicate-set-field
-    vim.system = function(cmd, _, on_exit)
-      local url = cmd[#cmd]
+    vim.system = function(_, opts, on_exit)
+      local url = opts.stdin:match('url = "(.-)"')
       table.insert(calls, url)
       local r = responses[url] or { code = 6 }
       vim.defer_fn(function()
@@ -246,9 +246,12 @@ describe("nuget.org requests", function()
       [base .. "nope/index.json"] = { status = "404" },
     })
     local found, failed, done = {}, {}, false
-    fast.latest({ "Serilog", "Nope", "Timeout" }, {
+    fast.latest({ "Serilog", "Nope", "Timeout", "Unknown" }, {
       prerelease = false,
       concurrency = 2,
+      feed_of = function(id)
+        return id ~= "Unknown" and require("nuget.feeds").nuget_org or nil
+      end,
       on_failed = function(id)
         table.insert(failed, id)
       end,
@@ -262,6 +265,7 @@ describe("nuget.org requests", function()
     end, 10))
     assert.same({ "Serilog" }, found)
     assert.same({ "Timeout" }, failed)
+    assert.equals(3, #calls, "a package whose feed is not known is not asked about")
   end)
 
   it("downloads the vulnerability database once for callers asking together, and again after a failure", function()
@@ -300,7 +304,7 @@ describe("nuget.org requests", function()
       local out
       registry.fetch(id, version, function(meta, failed)
         out = { meta = meta, failed = failed }
-      end)
+      end, require("nuget.feeds").nuget_org)
       assert.is_true(vim.wait(1000, function()
         return out ~= nil
       end, 10))

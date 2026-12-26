@@ -309,4 +309,13 @@ describe("formatting", function()
     assert.equals("abc  ", view.fit("abc", 5))
     assert.equals("abcd…", view.fit("abcdefgh", 5))
   end)
+
+  it("does not call up to date what no feed answered about", function()
+    local m = { loaded = {}, unchecked = 0 }
+    assert.equals("Everything is up to date", view.no_updates(m))
+    m.unchecked = 2
+    assert.equals("No updates found; 2 packages could not be checked", view.no_updates(m))
+    m.loaded.outdated = true
+    assert.equals("Everything is up to date", view.no_updates(m))
+  end)
 end)

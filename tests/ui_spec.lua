@@ -24,11 +24,14 @@ local function fake_dotnet(dir)
 end
 
 describe("window", function()
-  local dir, ui
+  local dir, ui, home
 
   before_each(function()
     dir = vim.fn.tempname()
     vim.fn.mkdir(dir, "p")
+    -- Never the config, or the credentials, of whoever runs the tests
+    home, vim.env.HOME = vim.env.HOME, dir
+    require("nuget.feeds").clear_cache()
     vim.fn.writefile({}, dir .. "/A.sln")
     require("nuget.cli").cmd = fake_dotnet(dir)
     vim.o.columns, vim.o.lines = 140, 40
@@ -38,6 +41,7 @@ describe("window", function()
 
   after_each(function()
     ui.close()
+    vim.env.HOME = home
     vim.fn.delete(dir, "rf")
   end)
 
@@ -360,6 +364,188 @@ describe("window", function()
     assert.same({ "Update to 4.4.0 (major)", "Choose version…" }, asked[1].items)
   end)
 
+  describe("with a private feed", function()
+    local changes, fast, feeds = require("nuget.changes"), require("nuget.fast"), require("nuget.feeds")
+    local registry = require("nuget.registry")
+    local private = {
+      name = "private",
+      label = "private",
+      url = "https://feed.example.com/index.json",
+      remote = true,
+      nuget_org = false,
+    }
+    local saved, asked, folders, opened, messages, why
+
+    before_each(function()
+      saved = {
+        { fast, "latest", fast.latest },
+        { fast, "advisories", fast.advisories },
+        { fast, "why_disabled", fast.why_disabled },
+        { feeds, "of", feeds.of },
+        { registry, "fetch", registry.fetch },
+        { changes, "fetch", changes.fetch },
+        { vim.ui, "open", vim.ui.open },
+        { vim.ui, "select", vim.ui.select },
+        { vim, "notify", vim.notify },
+      }
+      asked, folders, opened, messages, why = {}, {}, {}, {}, nil
+      -- Serilog is private, and the feed of Newtonsoft.Json cannot be told
+      feeds.of = function(id, folder)
+        folders[folder] = true
+        if id == "Newtonsoft.Json" then
+          return nil, "unknown"
+        end
+        return id == "Serilog" and private or feeds.nuget_org
+      end
+      fast.why_disabled = function() end
+      local function record(what, id, feed)
+        table.insert(asked, { what = what, id = id, feed = feed })
+      end
+      fast.latest = function(ids, opts, _, on_done)
+        for _, id in ipairs(ids) do
+          record("latest", id, opts.feed_of(id))
+        end
+        vim.schedule(on_done)
+        return { cancel = function() end }
+      end
+      fast.advisories = function(cb)
+        vim.schedule(function()
+          cb({})
+        end)
+      end
+      registry.fetch = function(id, version, cb, feed)
+        record("metadata", id .. "@" .. version, feed)
+        vim.schedule(function()
+          cb(nil, false, why or (not feed and "unknown") or nil)
+        end)
+      end
+      changes.fetch = function(id, _, _, cb, feed)
+        record("changes", id, feed)
+        cb(feed and not why and {} or nil, false, why or (not feed and "unknown") or nil)
+      end
+      vim.ui.open = function(url)
+        table.insert(opened, url)
+      end
+      vim.ui.select = function(_, _, cb)
+        cb(nil)
+      end
+      ---@diagnostic disable-next-line: duplicate-set-field
+      vim.notify = function(msg)
+        table.insert(messages, msg)
+      end
+      require("nuget").setup({ solution = dir .. "/A.sln" })
+    end)
+
+    after_each(function()
+      ui.close()
+      for _, s in ipairs(saved) do
+        s[1][s[2]] = s[3]
+      end
+    end)
+
+    local function select(s, id)
+      for row, line in ipairs(s.rows) do
+        if line.item and line.item.package.id == id then
+          vim.api.nvim_win_set_cursor(s.layout.list.win, { row, 0 })
+          vim.api.nvim_exec_autocmds("CursorMoved", { buffer = s.layout.list.buf })
+          return
+        end
+      end
+      error(id .. " is not in the list")
+    end
+
+    local function requests(what, id)
+      return vim.tbl_filter(function(r)
+        return r.what == what and vim.startswith(r.id, id)
+      end, asked)
+    end
+
+    local function wait_asked(what, id)
+      assert.is_true(vim.wait(2000, function()
+        return #requests(what, id) > 0
+      end, 10))
+    end
+
+    it("asks it, and nobody else, about its packages", function()
+      require("nuget").open({ tab = "updates" })
+      local s = wait_loaded()
+      select(s, "Serilog")
+      wait_asked("changes", "Serilog")
+      select(s, "Newtonsoft.Json")
+      wait_asked("changes", "Newtonsoft.Json")
+      -- What U asks to leave out unlisted versions
+      s.max_bump = "minor"
+      s.model.packages["serilog"].available = { "2.10.0", "2.12.0", "4.4.0" }
+      ui.actions.update_all()
+      assert.is_true(vim.wait(2000, function()
+        return #requests("metadata", "Serilog@2.12.0") > 0
+      end, 10))
+      for _, what in ipairs({ "latest", "metadata", "changes" }) do
+        assert.is_true(#requests(what, "Serilog") > 0, what)
+        for _, r in ipairs(requests(what, "Serilog")) do
+          assert.equals(private, r.feed, what)
+        end
+        for _, r in ipairs(requests(what, "Newtonsoft.Json")) do
+          assert.is_nil(r.feed, what)
+        end
+      end
+      for folder in pairs(folders) do
+        assert.is_not_nil(vim.iter(s.model.projects):find(function(path)
+          return vim.fs.dirname(path) == folder
+        end))
+      end
+    end)
+
+    it("does not look for its packages on nuget.org, nor for those of an unknown feed", function()
+      require("nuget").open({ tab = "updates" })
+      local s = wait_loaded()
+      select(s, "Serilog")
+      ui.actions.open_gallery()
+      assert.equals("Serilog comes from private, not from nuget.org", messages[#messages])
+      select(s, "Newtonsoft.Json")
+      ui.actions.open_gallery()
+      assert.matches("^Newtonsoft%.Json may not be on nuget%.org%. Its feed is not known", messages[#messages])
+      assert.same({}, opened)
+    end)
+
+    it("says why there are no details or release notes, instead of that there are none", function()
+      require("nuget").open({ tab = "updates" })
+      local s = wait_loaded()
+      local function pane()
+        return table.concat(vim.api.nvim_buf_get_lines(s.layout.details.buf, 0, -1, false), " ")
+      end
+      select(s, "Newtonsoft.Json")
+      wait_asked("changes", "Newtonsoft.Json")
+      assert.matches("Its feed is not known", pane())
+      ui.actions.open_changes()
+      assert.matches("^No release notes for Newtonsoft%.Json%. Its feed is not known", messages[#messages])
+      why = "denied"
+      select(s, "Serilog")
+      wait_asked("changes", "Serilog")
+      vim.wait(50)
+      assert.matches("private does not let nuget%.nvim in", pane())
+      ui.actions.open_changes()
+      assert.matches("private does not let nuget%.nvim in", messages[#messages])
+    end)
+
+    it("asks nobody about a search result whose feed is not one of ours", function()
+      require("nuget").open()
+      local s = wait_loaded()
+      local result = { id = "Newtonsoft.Json", version = "1.0.0", source = "somewhere else" }
+      asked = {}
+      s.tab = "browse"
+      s.search.query, s.search.results = "json", { result }
+      s.rows = {}
+      ui.actions.prerelease()
+      assert.is_true(vim.wait(2000, function()
+        return #requests("metadata", "Newtonsoft.Json") > 0
+      end, 10))
+      for _, r in ipairs(requests("metadata", "Newtonsoft.Json")) do
+        assert.is_nil(r.feed)
+      end
+    end)
+  end)
+
   it("cycles the limit of U with b, and shows it in the hints", function()
     require("nuget").open({ tab = "updates" })
     local s = wait_loaded()
@@ -483,6 +669,23 @@ describe("window", function()
       for _, a in ipairs(asked) do
         assert.equals("Serilog 2.10.0 4.4.0", a)
       end
+    end)
+
+    it("starts waiting again for a package the cursor comes back to", function()
+      settled()
+      -- Requests of the loading itself may still be on their way
+      vim.wait(300)
+      asked = {}
+      move(2)
+      vim.wait(150)
+      move(1)
+      move(2)
+      vim.wait(150)
+      assert.same({}, asked)
+      assert.is_true(vim.wait(2000, function()
+        return #asked > 0
+      end, 10))
+      assert.same({ "Serilog 2.10.0 4.4.0" }, asked)
     end)
 
     it("drops an answer for a package the cursor has left", function()
