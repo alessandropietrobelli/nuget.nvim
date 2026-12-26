@@ -3,9 +3,9 @@
 -- On a large solution `--outdated` and `--deprecated` take minutes: they ask every feed about
 -- every package of every project. Asking each package's own feed (feeds.lua) takes seconds: the
 -- flat container lists a package's versions, nuget.org's vulnerability index is what NuGet audit
--- itself uses, and a version's metadata says whether it is deprecated. The dotnet reports still run
--- and override these answers when they arrive; they are the only source for a package whose feed
--- cannot be told or does not let us in.
+-- itself uses, and a version's metadata says whether it is deprecated. The dotnet reports that
+-- are on (`verify`) still run and override these answers when they arrive; they are the only
+-- source for a package whose feed cannot be told or does not let us in.
 local semver = require("nuget.semver")
 
 local M = {}
@@ -15,30 +15,39 @@ M.vulnerability_index = "https://api.nuget.org/v3/vulnerabilities/index.json"
 
 local SEVERITY = { [0] = "Low", [1] = "Moderate", [2] = "High", [3] = "Critical" }
 
+local ESCAPES = { ["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+
+--- A value between the quotes of a curl config file.
+---@param s string
+---@return string
+local function quoted(s)
+  return (s:gsub('[\\"\n\r\t]', ESCAPES))
+end
+
 --- GET a document. On failure `err` says why: "missing" when the server answered 404 (the package
---- or version is not there), "denied" when it wants other credentials (401, 403), "failed" for
---- anything else (no curl, no network, a server error), which is worth asking again later.
+--- or version is not there), "denied" when it wants other credentials (401, 403, or the 203 of a
+--- sign-in page), "failed" for anything else (no curl, no network, a server error), which is worth
+--- asking again later.
+---
+--- The URL and the credentials go through curl's standard input: the arguments of a process are
+--- visible to every other one, and some feeds have a key in their URL.
 ---@param url string
 ---@param cb fun(body: string?, err: "missing"|"denied"|"failed"|nil)
 ---@param auth string? "user:password" for this host; curl does not pass it on to another one
 function M.get(url, cb, auth)
-  local cmd = { "curl", "-sL", "--compressed", "--max-time", "20", "-w", "\n%{http_code}" }
-  local opts = { text = true }
+  local cmd = { "curl", "-sL", "--compressed", "--max-time", "20", "-w", "\n%{http_code}", "--config", "-" }
+  local stdin = ('url = "%s"\n'):format(quoted(url))
   if auth then
-    -- Through the standard input: the arguments of a process are visible to every other one
-    vim.list_extend(cmd, { "--config", "-" })
-    local escapes = { ["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
-    opts.stdin = ('user = "%s"\n'):format((auth:gsub('[\\"\n\r\t]', escapes)))
+    stdin = stdin .. ('user = "%s"\n'):format(quoted(auth))
   end
-  table.insert(cmd, url)
-  local spawned = pcall(vim.system, cmd, opts, function(result)
+  local spawned = pcall(vim.system, cmd, { text = true, stdin = stdin }, function(result)
     vim.schedule(function()
       local body, status = (result.stdout or ""):match("^(.*)\n(%d%d%d)$")
       if result.code ~= 0 or not status then
         return cb(nil, "failed")
       elseif status == "404" then
         return cb(nil, "missing")
-      elseif status == "401" or status == "403" then
+      elseif status == "401" or status == "403" or status == "203" then
         return cb(nil, "denied")
       elseif not status:match("^2") then
         return cb(nil, "failed")
@@ -81,12 +90,18 @@ function M.why_disabled(config)
     return "`fast` is off"
   elseif vim.fn.executable("curl") ~= 1 then
     return "curl is not installed"
-  elseif
-    config.sources
-    and not vim.iter(config.sources):any(function(s)
-      return s:lower():find("nuget.org", 1, true) ~= nil
-    end)
-  then
+  elseif config.sources then
+    for _, s in ipairs(config.sources) do
+      if s:lower():find("nuget.org", 1, true) then
+        return nil
+      end
+    end
+    -- nuget.config may call nuget.org something else
+    for _, feed in ipairs((require("nuget.feeds").list(vim.fn.getcwd(), config.sources))) do
+      if feed.nuget_org then
+        return nil
+      end
+    end
     return "nuget.org is not among `sources`"
   end
   return nil
@@ -142,11 +157,11 @@ end
 ---@field prerelease boolean
 ---@field concurrency integer
 ---@field feed_of fun(id: string): NugetFeed? the feed to ask about a package, from `feeds.of`
----@field on_failed fun(id: string)?
+---@field on_failed fun(id: string, err: "denied"|"failed")?
 
 --- Latest version of each package on its feed, with every version listed there. Packages without
---- a feed are not asked about at all; those the feed does not have, or does not let us see, are
---- skipped; those it could not be asked about go to `opts.on_failed`.
+--- a feed are not asked about at all; those the feed does not have are skipped; those it does not
+--- let us see, or could not be asked about, go to `opts.on_failed`.
 ---@param ids string[]
 ---@param opts NugetLatestOpts
 ---@param on_result fun(id: string, latest: string, versions: string[])
@@ -165,12 +180,16 @@ function M.latest(ids, opts, on_result, on_done)
   return M.each_limited(asked, opts.concurrency, function(item, done)
     local id, feed = item.id, item.feed
     local function answer(data, err)
-      local versions = data and type(data.versions) == "table" and data.versions
+      -- Only what reads as a version: a feed may answer anything
+      local versions = data
+        and vim.tbl_filter(function(v)
+          return type(v) == "string" and semver.parse(v) ~= nil
+        end, type(data.versions) == "table" and data.versions or {})
       local latest = versions and semver.max(versions, opts.prerelease)
       if latest then
         on_result(id, latest, versions)
-      elseif err == "failed" and opts.on_failed then
-        opts.on_failed(id)
+      elseif err and err ~= "missing" and opts.on_failed then
+        opts.on_failed(id, err)
       end
       done()
     end

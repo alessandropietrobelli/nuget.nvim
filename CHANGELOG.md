@@ -19,17 +19,18 @@ keys may land in a minor release; they will always be listed here.
   too, in the window and in project files: each package is asked about on the
   feed it comes from. Feeds that need no credentials work, and those with a
   clear-text password or an environment variable in `packageSourceCredentials`;
-  credential providers (Azure Artifacts) do not. `:checkhealth nuget` says which
-  feeds are asked and why the others are not
+  credential providers (Azure Artifacts) do not. Project files only use the
+  credentials in your own `NuGet.Config`, not those in a repository's.
+  `:checkhealth nuget` says which feeds are asked and why the others are not
   ([#3](https://github.com/alessandropietrobelli/nuget.nvim/issues/3)).
 
 ### Changed
 
 - With several feeds configured, a package that was never restored and has no
-  `packageSourceMapping` is not asked about directly: its answers come from
-  `dotnet`.
-- `o` on a package from a private feed says so instead of opening a nuget.org
-  page that does not exist.
+  `packageSourceMapping` is not asked about directly: newer versions come
+  from `dotnet`, and the details say why there is nothing else.
+- `o` opens nuget.org only for packages that come from there, and says so for the
+  others.
 
 ### Fixed
 

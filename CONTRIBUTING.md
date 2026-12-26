@@ -29,9 +29,9 @@ The most common reports, and what they usually are:
 - *"A private feed shows an error when I search"*: the feed does not offer NuGet's search service,
   or its credentials are not available to `dotnet`. Run `dotnet package search <id>` in a terminal:
   if it fails there too, it is not the plugin.
-- *"An update I know about is missing"*: if the package lives on a feed `:checkhealth nuget` says is not
-  asked directly, it shows up when `dotnet list package --outdated` finishes — the header says
-  *verifying versions with dotnet* until then.
+- *"An update I know about is missing"*: if the package lives on a feed that is not
+  asked directly (`:checkhealth nuget` says which), it shows up when `dotnet list package --outdated`
+  finishes — the header says *verifying versions with dotnet* until then.
 - *"It is slow to open"*: the package list itself is `dotnet list package`, and on a solution with
   hundreds of projects that takes a while. The window fills in as soon as it returns.
 
@@ -62,9 +62,9 @@ nvim --headless -u tests/minimal_init.lua \
 ```
 
 The suite needs [plenary.nvim](https://github.com/nvim-lua/plenary.nvim): clone it into `deps/`, or it
-is picked up from lazy.nvim's install directory. It does not touch the network: the window tests
-run against a fake `dotnet` that replays the fixtures. CI also loads every module against Neovim
-stable and nightly.
+is picked up from lazy.nvim's install directory. It needs no internet connection: the window tests
+run against a fake `dotnet` that replays the fixtures, and the feed tests run `curl` against a server
+on localhost. CI also loads every module and runs the suite on Neovim 0.10, stable and nightly.
 
 Keep `README.md` in sync when you change behaviour, keys or configuration defaults — its `setup()`
 block mirrors `default_config` in `lua/nuget/init.lua`.

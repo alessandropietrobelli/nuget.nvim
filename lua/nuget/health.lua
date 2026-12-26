@@ -1,27 +1,49 @@
 local M = {}
 
---- Say of each feed whether it answers the quick checks, and why not. Names only: a feed's URL
---- may say who its owner is, and this report gets pasted into issues.
+--- Say of each feed whether it is asked directly, for what, and why not. Labels only: a feed's
+--- URL may hold a key or say who its owner is, and this report gets pasted into issues.
 ---@param config NugetConfig
-function M.check_feeds(config)
+---@param projects string[]? projects whose folders may have a nuget.config of their own
+function M.check_feeds(config, projects)
   local health = vim.health
   local feeds = require("nuget.feeds")
   if vim.fn.executable("curl") ~= 1 or not (config.fast or config.details.fetch) then
     return
   end
   feeds.clear_cache()
-  local list, broken = feeds.list(vim.fn.getcwd(), config.sources)
-  if broken then
-    return health.warn("Could not read " .. vim.fn.fnamemodify(broken, ":~:.") .. ": no feed is asked directly", {
-      "Updates still come from `dotnet list package --outdated`",
-    })
+  local cwd = vim.fn.getcwd()
+  local list, broken = feeds.list(cwd, config.sources)
+  local files = { broken }
+  for _, path in ipairs(projects or {}) do
+    local _, file = feeds.list(vim.fs.dirname(path), config.sources)
+    if file and not vim.tbl_contains(files, file) then
+      table.insert(files, file)
+    end
   end
-  local why, pending = {}, 0
+  for _, file in ipairs(files) do
+    health.warn(
+      ("Could not read %s: the feeds are not asked about the packages below it"):format(
+        vim.fn.fnamemodify(file, ":~:.")
+      )
+    )
+  end
+  if broken then
+    return
+  end
+
+  local no_updates = require("nuget.fast").why_disabled(config)
+  local asked = "asked directly"
+  if no_updates then
+    asked = "asked directly for details only: the quick checks are off, because " .. no_updates
+  elseif not config.details.fetch then
+    asked = "asked directly for updates only (details.fetch = false)"
+  end
+  local answers, pending = {}, 0
   for i, feed in ipairs(list) do
     if feed.remote and not feed.nuget_org then
       pending = pending + 1
-      feeds.probe(feed, function(reason)
-        why[i] = reason or false
+      feeds.probe(feed, cwd, config.sources, function(why, no_details)
+        answers[i] = { why = why, no_details = no_details }
         pending = pending - 1
       end)
     end
@@ -29,18 +51,41 @@ function M.check_feeds(config)
   vim.wait(25000, function()
     return pending == 0
   end, 20)
+
+  local advice = config.verify.outdated and "Its updates come from `dotnet list package --outdated`"
+    or "Turn on `verify.outdated` to see the updates of its packages"
+  local own = {}
+  for _, feed in ipairs((feeds.list(cwd, config.sources, true))) do
+    own[feed.name:lower()] = feed
+  end
   for i, feed in ipairs(list) do
+    local name, answer = "Feed " .. feed.label, answers[i]
     if feed.nuget_org then
-      health.ok("Feed " .. feed.name .. ": asked directly")
+      health.ok(name .. ": " .. asked)
+    elseif feed.problem then
+      health.warn(name .. " is not asked directly: " .. feed.problem, { advice })
     elseif not feed.remote then
-      health.info("Feed " .. feed.name .. ": a folder, read by dotnet only")
-    elseif why[i] == false then
-      health.ok("Feed " .. feed.name .. ": asked directly")
+      health.info(name .. ": a folder, read by dotnet only")
+    elseif not answer or answer.why then
+      health.warn(
+        ("%s is not asked directly: %s"):format(name, answer and answer.why or "it did not answer in time"),
+        { "Its packages show no details", advice }
+      )
     else
-      health.warn(("Feed %s is not asked directly: %s"):format(feed.name, why[i] or "it did not answer in time"), {
-        "Its packages show no details, and their updates come from `dotnet list package --outdated`",
-      })
+      health.ok(name .. ": " .. asked)
+      if answer.no_details then
+        health.info(("%s: no details or deprecations, %s"):format(name, answer.no_details))
+      end
+      local same = own[feed.name:lower()]
+      if config.inline.enabled and feed.auth and not (same and same.auth == feed.auth) then
+        health.info(
+          name .. ": not asked with credentials for project files, which only use those in your own NuGet.Config"
+        )
+      end
     end
+  end
+  if #list > 1 and not feeds.config(cwd).mapping then
+    health.info("Several feeds and no packageSourceMapping: a package is asked about once it has been restored")
   end
 end
 
@@ -102,9 +147,10 @@ function M.check()
     end
   end
 
-  M.check_feeds(config)
-
   local sln = require("nuget.solution")
+  local projects = sln.find_projects(vim.fn.getcwd())
+  M.check_feeds(config, projects)
+
   local solutions = sln.find_solutions(vim.fn.getcwd())
   if #solutions > 0 then
     health.ok("Solution: " .. table.concat(
@@ -114,7 +160,6 @@ function M.check()
       ", "
     ))
   else
-    local projects = sln.find_projects(vim.fn.getcwd())
     if #projects > 0 then
       health.ok(("No solution; %d project(s) below the current directory"):format(#projects))
     else

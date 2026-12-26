@@ -46,10 +46,11 @@ Serilog                      3.0.0, 2.10.0 ↑ 4.4.0 major · 2.12.0 minor ≠
 
 ## How it works
 
-Everything that reads or changes packages goes through the `dotnet` CLI — `dotnet list package`,
-`dotnet package search`, `dotnet add` / `remove package` — so `nuget.config`, private feeds and
-their credentials behave exactly as they do in a terminal, and central package management is
-handled by the SDK itself.
+The package list, searching, installing, updating and removing go through the `dotnet` CLI —
+`dotnet list package`, `dotnet package search`, `dotnet add` / `remove package` — so
+`nuget.config`, private feeds and their credentials behave exactly as they do in a terminal, and
+central package management is handled by the SDK itself. Only the quick checks and the details read
+`nuget.config` themselves: see [Private feeds](#private-feeds).
 
 The one exception is what the SDK refuses to edit: package items in `Directory.Build.props` and
 `GlobalPackageReference` (`dotnet add` fails with *"Cannot edit items in imported files"*). For
@@ -134,7 +135,7 @@ when there are several). Without one, the projects below the current directory a
 | `]` | More search results |
 | `p` | Include / exclude prerelease versions |
 | `r` | Refresh |
-| `o` / `O` / `a` | Open on nuget.org / the project site / the advisory |
+| `o` / `O` / `a` | Open on nuget.org (packages from there) / the project site / the advisory |
 | `c` | What changed in an installed package's update: open the release notes, or the comparison on GitHub with the installed version (the lowest, when projects differ) |
 | `J` / `K` | Scroll the details |
 | `?` | All keys |
@@ -212,15 +213,18 @@ vim.api.nvim_create_autocmd("User", {
 
 ### Private feeds
 
-Each package is asked about on one feed, the one it comes from, and never on another: the id of a
-private package is not sent to nuget.org. The feed is, in this order:
+The quick checks, the details and the versions in project files ask one feed about each package,
+the one it comes from: they do not send the id of a private package to nuget.org. `dotnet` itself
+still asks the feeds as it does in a terminal; `packageSourceMapping` limits which ones it asks
+about a package. The feed is, in this order:
 
 1. the one `packageSourceMapping` gives it to in `nuget.config`
 2. the one it was downloaded from, which NuGet notes in the global packages folder
-3. the only one there is, when just one is configured
+3. the only one there is, when just one is configured (folders count) and the package was not
+   downloaded from somewhere else
 
-When none of these says, as for a package not restored yet, nothing is asked and the answer comes
-from `dotnet`.
+When none of these says, as for a package not restored yet, nothing is asked: newer versions come
+from `dotnet`, and there are no details, release notes or versions in project files.
 
 A feed needs to speak the NuGet V3 protocol, as GitHub Packages, ProGet and BaGet do. If it is
 private, its credentials are read from `packageSourceCredentials`, in clear text or from an
@@ -235,10 +239,20 @@ environment variable:
 </packageSourceCredentials>
 ```
 
-They are sent only to the feed's own host, and never shown. `NuGetPackageSourceCredentials_my-feed`
-works too. Credential providers (Azure Artifacts) and encrypted passwords are not used: packages
-from those feeds keep going through `dotnet` alone. `:checkhealth nuget` says which feeds are asked
-directly and why the others are not.
+They are sent only to the feed's own host, are never shown, and stay off the command line. The
+variable `NuGetPackageSourceCredentials_my-feed`, set to `Username=me;Password=…`, works too and
+comes first. Credential providers (Azure Artifacts), encrypted passwords and anything but basic
+authentication are not used: packages from those feeds keep going through `dotnet` alone.
+
+Project files are stricter, because opening a file should be safe in a repository you have not
+looked at: there, only the credentials in your own `NuGet.Config` are used, and only for the
+address that file gives. Those in the repository's `nuget.config` are used in the window alone.
+
+If you set `sources`, keep nuget.org among them: without it the quick checks are off for every
+feed. Its vulnerability database is always downloaded whole, so no package id is sent for it.
+
+`:checkhealth nuget` says which feeds are asked directly and why the others are not. After fixing
+credentials, press `r` in the window.
 
 ## Configuration
 
@@ -263,7 +277,7 @@ require("nuget").setup({
   fast_concurrency = 12,
   -- dotnet reports that also run in the background and override the quick answers.
   -- `outdated` is the only way to see newer versions on a feed that cannot be asked directly.
-  -- `vulnerable` and `deprecated` rarely add anything and can take many minutes; they are
+  -- `vulnerable` and `deprecated` add little for the other feeds and can take minutes; they are
   -- forced on when `fast` is off or unavailable.
   verify = {
     outdated = true,
@@ -355,9 +369,9 @@ files follow your colour scheme:
   `:Nuget version` still work there, through `dotnet`.
 - **Release notes** are the link the package gives, or its GitHub releases page, or its notes on
   nuget.org. A package with none of these shows nothing.
-- **Comparing versions** needs `git`, a GitHub repository (the package's repository or project
-  site), and tags there called after the version (`1.2.3`, `v1.2.3`, `release-1.2.3`) or the
-  package and the version (`Azure.Core_1.2.3`). In a repository that numbers its releases apart
+- **Comparing versions** needs `git`, a public GitHub repository (the package's repository or
+  project site), and tags there called after the version (`1.2.3`, `v1.2.3`, `release-1.2.3`) or
+  the package and the version (`Azure.Core_1.2.3`). In a repository that numbers its releases apart
   from its packages, a tag may be another release's.
 - **`packages.config` projects** are not supported, as `dotnet list package` does not read them.
 - **Where a version is written** is read from the files, not from an MSBuild evaluation:

@@ -19,7 +19,7 @@ M.default_config = {
   fast_concurrency = 12,
   -- dotnet reports that also run in the background and override the quick answers.
   -- `outdated` is the only way to see newer versions on a feed that cannot be asked directly.
-  -- `vulnerable` and `deprecated` rarely add anything and can take many minutes; they are
+  -- `vulnerable` and `deprecated` add little for the other feeds and can take minutes; they are
   -- forced on when `fast` is off or unavailable.
   verify = {
     outdated = true,

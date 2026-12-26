@@ -75,7 +75,7 @@ describe("fetching release notes", function()
       if missing[cmd[1]] then
         error("ENOENT: no such file or directory (cmd): '" .. cmd[1] .. "'")
       end
-      table.insert(calls, cmd[1] .. " " .. cmd[#cmd])
+      table.insert(calls, cmd[1] .. " " .. (cmd[1] == "curl" and opts.stdin:match('url = "(.-)"') or cmd[#cmd]))
       if cmd[1] == "git" then
         git = { cmd = cmd, opts = opts }
       end
@@ -115,7 +115,7 @@ describe("fetching release notes", function()
       "git https://github.com/a/b",
     }, calls)
     assert.same(expected, (fetch("1.0.0")))
-    assert.same(expected, changes.cached("My.Package", "1.0.0", "2.0.0"))
+    assert.same(expected, changes.cached("My.Package", "1.0.0", "2.0.0", feeds.nuget_org))
     assert.equals(2, #calls)
   end)
 
@@ -196,7 +196,7 @@ describe("fetching release notes", function()
     local found, failed = fetch("1.0.0")
     assert.is_nil(found)
     assert.is_true(failed)
-    assert.is_nil(changes.cached("My.Package", "1.0.0", "2.0.0"))
+    assert.is_nil(changes.cached("My.Package", "1.0.0", "2.0.0", feeds.nuget_org))
   end)
 
   it("links the notes on nuget.org when there is no GitHub repository", function()

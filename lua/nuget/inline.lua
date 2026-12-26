@@ -93,18 +93,29 @@ local function report_unreachable(names)
   problem("network", #list > 0 and UNREACHABLE:format(table.concat(list, ", ")) or nil)
 end
 
+--- Report the feeds that refused the user's credentials: their packages look up to date.
+---@param names table<string, true>
+local function report_refused(names)
+  for name in pairs(names) do
+    problem(
+      "refused " .. name,
+      name .. " refused its credentials: its packages show nothing in project files. See :checkhealth nuget"
+    )
+  end
+end
+
 --- The feed of a package written in a file, and the key of what that feed says about it. Nil when
---- the feed cannot be told.
+--- the feed cannot be told. Only the user's own credentials are used: see feeds.lua.
 ---@param id string
 ---@param path string the file
 ---@param version string?
 ---@return string? key, NugetFeed? feed
 local function key_of(id, path, version)
-  local feed = feeds.of(id, path ~= "" and vim.fs.dirname(path) or vim.fn.getcwd(), config().sources)
+  local feed = feeds.of(id, path ~= "" and vim.fs.dirname(path) or vim.fn.getcwd(), config().sources, true)
   if not feed then
     return nil
   end
-  return (feed.url .. " " .. id .. (version and ("@" .. version) or "")):lower(), feed
+  return feeds.key(feed) .. (id .. (version and ("@" .. version) or "")):lower(), feed
 end
 
 ---@param buf integer
@@ -236,16 +247,22 @@ local function fetch_versions(ids, path, done)
     end
   end
   if #missing > 0 then
-    local failed, unreachable = {}, {}
+    local failed, unreachable, refused = {}, {}, {}
     fast.latest(missing, {
       prerelease = true,
       concurrency = config().fast_concurrency,
       feed_of = function(id)
         return asked[id].feed
       end,
-      on_failed = function(id)
-        failed[asked[id].key] = true
-        unreachable[asked[id].feed.name] = true
+      on_failed = function(id, err)
+        local feed = asked[id].feed
+        if err == "denied" then
+          -- Without credentials it is a feed only dotnet can ask, which :checkhealth explains
+          refused[feed.label] = feed.auth and true or nil
+        else
+          failed[asked[id].key] = true
+          unreachable[feed.label] = true
+        end
       end,
     }, function(id, _, versions)
       cache[asked[id].key] = { versions = versions }
@@ -262,6 +279,7 @@ local function fetch_versions(ids, path, done)
         end
       end
       report_unreachable(unreachable)
+      report_refused(refused)
     end)
   end
   -- Always answered later, never before the caller returns
@@ -411,7 +429,7 @@ function M.refresh(buf)
     registry.fetch(w.id, w.version, function(meta, err)
       if err then
         store[w.key] = nil
-        unreachable[w.feed.name] = true
+        unreachable[w.feed.label] = true
       else
         store[w.key] = meta and meta.deprecation or false
         if meta and meta.deprecation then
@@ -534,7 +552,7 @@ function M.is_enabled()
   return vim.fn.exists("#" .. AUGROUP .. "#BufReadPost") == 1
 end
 
---- Show versions in the project files open now and in those opened later, asking nuget.org
+--- Show versions in the project files open now and in those opened later, asking the feeds
 --- again about everything.
 function M.enable()
   M.clear_cache()

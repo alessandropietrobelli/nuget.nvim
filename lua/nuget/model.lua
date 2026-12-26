@@ -30,12 +30,13 @@ local M = {}
 ---@field packages table<string, NugetPackage> by lower-case id
 ---@field projects string[] every project of the target, sorted by name
 ---@field loaded table<NugetListKind, boolean>
+---@field unchecked integer packages whose feed gave the quick checks no answer about newer versions
 
 local SEVERITY_RANK = { low = 1, moderate = 2, high = 3, critical = 4 }
 
 ---@return NugetModel
 function M.new()
-  return { packages = {}, projects = {}, loaded = {} }
+  return { packages = {}, projects = {}, loaded = {}, unchecked = 0 }
 end
 
 ---@param model NugetModel
@@ -339,7 +340,7 @@ end
 ---
 --- A project whose version cannot be read goes to the latest version when there is no limit, and
 --- is left out under one. Nothing is planned when the answer is unknown, and the second value
---- says why: "versions" when they were never listed (a private feed, before they are fetched),
+--- says why: "versions" when they were never listed (a feed that cannot be asked directly),
 --- "unreadable" when no project's version can be read under a limit.
 ---@param pkg NugetPackage
 ---@param max_bump NugetBump

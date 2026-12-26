@@ -1,13 +1,18 @@
 -- Which feed a package comes from, and requests to that feed.
 --
 -- The quick checks and the details pane ask one feed about each package: the one it comes from.
--- The id of a private package must never reach nuget.org or another feed, so when the feed
--- cannot be told nothing is asked, and the dotnet reports, which ask by NuGet's own rules, are
--- the only source.
+-- These requests must never send the id of a private package to nuget.org or to another feed, so
+-- when the feed cannot be told nothing is asked, and the dotnet reports, which ask by NuGet's own
+-- rules, are the only source.
 --
 -- nuget.config is read here rather than through `dotnet nuget list source`, which prints neither
 -- credentials nor package source mapping. Credentials stay in memory, go to curl through its
 -- standard input (its arguments are visible to every process), and only to the feed's own host.
+--
+-- Opening a project file must be safe in a repository nobody has looked at, and its nuget.config
+-- could name any server and ask for any environment variable. So for the versions in project
+-- files (`own_only`) only the user's own config gives credentials, and only to the address it
+-- gives itself. The window runs dotnet, which follows the repository's config anyway.
 local fast = require("nuget.fast")
 local semver = require("nuget.semver")
 local xml = require("nuget.xml")
@@ -18,8 +23,10 @@ local uv = vim.uv or vim.loop
 
 ---@class NugetFeed
 ---@field name string as nuget.config calls it
+---@field label string the name to show: never a URL, which may hold a secret
 ---@field url string service index, or a folder
----@field remote boolean false for a folder, which is never asked
+---@field remote boolean false for a folder, or an address that cannot be read: never asked
+---@field problem string? why the address cannot be read
 ---@field nuget_org boolean
 ---@field auth string? "user:password"
 ---@field auth_problem string? why the credentials written for it cannot be used
@@ -30,12 +37,16 @@ local uv = vim.uv or vim.loop
 ---@field packages string the global packages folder
 ---@field broken string? a config file that could not be read: no feed can be told then
 ---@field at integer when it was read
----@field routes table<string, NugetFeed|false> answers of `of`
+---@field routes table<string, {feed: NugetFeed?, why: NugetNoFeed?}> answers of `of`
+
+--- Why there is no feed to ask about a package: its feed is a folder, it cannot be told, or a
+--- config file cannot be read.
+---@alias NugetNoFeed "folder"|"unknown"|"config"
 
 local NUGET_ORG_INDEX = "https://api.nuget.org/v3/index.json"
 
 ---@type NugetFeed
-M.nuget_org = { name = "nuget.org", url = NUGET_ORG_INDEX, remote = true, nuget_org = true }
+M.nuget_org = { name = "nuget.org", label = "nuget.org", url = NUGET_ORG_INDEX, remote = true, nuget_org = true }
 
 --- How long the config files and the routes read from disk are kept: long enough to draw a file
 --- full of packages, short enough to notice a restore or an edited nuget.config.
@@ -158,12 +169,20 @@ local function decode_name(s)
   end))
 end
 
+--- The folder NuGet takes as home.
+---@return string
+local function home_folder()
+  return uv.os_getenv("DOTNET_CLI_HOME") or uv.os_homedir() or ""
+end
+
 --- The config files that apply to a folder, the farthest first: machine, user, then every
 --- folder from the root down to it.
 ---@param dir string
----@return string[] files, string user_file
+---@return string[] own the machine's and the user's
+---@return string[] near those of the folder and the ones above it
+---@return string user_file
 local function config_files(dir)
-  local home = uv.os_homedir() or ""
+  local home = home_folder()
   local files = {}
   local function add_folder(folder)
     local found = vim.fn.globpath(vim.fn.escape(folder, "\\,*?[{"), "**/*.[cC]onfig", true, true)
@@ -197,7 +216,7 @@ local function config_files(dir)
     local parent = vim.fs.dirname(folder)
     folder = parent ~= folder and parent or nil
   end
-  return vim.list_extend(files, near), user_file
+  return files, near, user_file
 end
 
 ---@param url string
@@ -225,25 +244,57 @@ end
 ---@param url string
 ---@return NugetFeed
 local function new_feed(name, url)
-  local _, host = origin(url)
-  if host and (host == "nuget.org" or host:sub(-10) == ".nuget.org") then
-    return { name = name, url = NUGET_ORG_INDEX, remote = true, nuget_org = true }
+  -- A user and password inside the URL are credentials like the others
+  local before, userinfo, after = url:match("^(%a+://)([^/?#]*)@(.*)$")
+  local auth
+  if before then
+    url = before .. after
+    auth = userinfo:gsub("%%(%x%x)", function(hex)
+      return string.char(tonumber(hex, 16))
+    end)
   end
-  return { name = name, url = url, remote = host ~= nil, nuget_org = false }
+  local _, host = origin(url)
+  local feed = { name = name, label = name, url = url, remote = host ~= nil, nuget_org = false }
+  if name:find("://", 1, true) then
+    feed.label = host or "a feed without a name"
+  end
+  if host and (host == "nuget.org" or host:sub(-10) == ".nuget.org") then
+    feed.url, feed.nuget_org = NUGET_ORG_INDEX, true
+  elseif host then
+    feed.auth = auth
+  end
+  return feed
+end
+
+--- The credentials in NuGetPackageSourceCredentials_<name>, which NuGet prefers to the files:
+--- "Username=…;Password=…", then maybe ";ValidAuthenticationTypes=…". The password may have a `;`.
+---@param name string
+---@return table<string, string>?
+local function env_credentials(name)
+  local env = uv.os_getenv("NuGetPackageSourceCredentials_" .. name)
+  local lower = env and env:lower()
+  local _, user_from = (lower or ""):find("^%s*username=")
+  local user_to, password_from = (lower or ""):find(";%s*password=")
+  if not env or not user_from or not user_to then
+    return nil
+  end
+  local types_at, types_from = lower:find(";%s*validauthenticationtypes=[^;]*$")
+  if types_at then
+    types_from = lower:find("=", types_at, true)
+  end
+  return {
+    username = env:sub(user_from + 1, user_to - 1),
+    cleartextpassword = env:sub(password_from + 1, types_at and types_at - 1 or nil),
+    validauthenticationtypes = types_from and env:sub(types_from + 1) or nil,
+    literal = "yes",
+  }
 end
 
 --- Give a feed the credentials written for it, or the reason they cannot be used.
 ---@param feed NugetFeed
 ---@param values table<string, string>? by lower-case key, from packageSourceCredentials
 local function set_credentials(feed, values)
-  -- NuGet prefers this variable to the file
-  local env = uv.os_getenv("NuGetPackageSourceCredentials_" .. feed.name)
-  if env then
-    values = {}
-    for key, value in env:gmatch("%s*(%w+)%s*=([^;]*)") do
-      values[key:lower() == "password" and "cleartextpassword" or key:lower()] = value
-    end
-  end
+  values = env_credentials(feed.name) or values
   if not values then
     return
   end
@@ -254,8 +305,12 @@ local function set_credentials(feed, values)
     feed.auth_problem = values.password and "its password is encrypted, which only NuGet can read"
       or "its credentials have no password"
   else
-    local user, no_user = expand(values.username or "")
-    local password, no_password = expand(values.cleartextpassword)
+    local user, password = values.username or "", values.cleartextpassword
+    local no_user, no_password
+    if not values.literal then
+      user, no_user = expand(user)
+      password, no_password = expand(password)
+    end
     local missing = no_user or no_password
     if missing then
       feed.auth_problem = ("its credentials use the variable %s, which is not set"):format(missing)
@@ -265,92 +320,144 @@ local function set_credentials(feed, values)
   end
 end
 
----@param dir string
----@return NugetFeedConfig
-local function read_config(dir)
-  local files, user_file = config_files(dir)
-  local order, urls = {}, {}
-  local disabled, credentials, mapping = {}, {}, {}
-  local packages, broken, mapped_feed
-  local function add_source(name, url)
-    if not urls[name] then
-      table.insert(order, name)
-    end
-    urls[name] = url
+--- A config file as UTF-8: NuGet also reads UTF-16, which some editors write.
+---@param text string
+---@return string?
+local function as_utf8(text)
+  local mark = text:sub(1, 2)
+  if mark == "\255\254" or mark == "\254\255" then
+    return vim.iconv(text:sub(3), mark == "\255\254" and "utf-16le" or "utf-16be", "utf-8")
   end
+  return text
+end
+
+---@class NugetFeedSettings what the config files say, before the feeds are made from it
+---@field names string[] lower-case, in order
+---@field sources table<string, {name: string, url: string, missing: string?}> by lower-case name
+---@field disabled table<string, true> by name as written, as NuGet compares them
+---@field credentials table<string, table<string, string>> by lower-case name
+---@field mapping table<string, string[]> by lower-case name
+---@field packages string?
+
+--- Add what a config file says to what the farther ones said.
+---@param s NugetFeedSettings
+---@param file string
+---@param own_only boolean? leave out credentials and environment variables
+local function merge_file(s, file, own_only)
+  local text = as_utf8(assert(xml.read(file)))
+  local found = assert(text and elements(text))
+  local mapped_feed
+  for _, e in ipairs(found) do
+    local section, inside = (e.path[2] or ""):lower(), e.path[3]
+    local tag, key, value = e.name:lower(), e.attrs.key, e.attrs.value
+    if section == "packagesources" then
+      if tag == "clear" then
+        s.names, s.sources = {}, {}
+      elseif key then
+        local name = key:lower()
+        if tag == "remove" or (tag == "add" and value and not s.sources[name]) then
+          s.names = vim.tbl_filter(function(other)
+            return other ~= name
+          end, s.names)
+        end
+        if tag == "remove" then
+          s.sources[name] = nil
+        elseif tag == "add" and value then
+          if not s.sources[name] then
+            table.insert(s.names, name)
+          end
+          local url, missing = value, nil
+          if not own_only then
+            url, missing = expand(value)
+          elseif value:find("%%[%w_]+%%") then
+            missing = value:match("%%([%w_]+)%%")
+          end
+          s.sources[name] = { name = key, url = url, missing = missing }
+        end
+      end
+    elseif section == "disabledpackagesources" then
+      -- A nearer "false" does not enable a source again, only <clear /> does
+      if tag == "clear" then
+        s.disabled = {}
+      elseif tag == "add" and key and (value or ""):lower() == "true" then
+        s.disabled[key] = true
+      end
+    elseif section == "packagesourcecredentials" and not own_only then
+      if not inside and tag == "clear" then
+        s.credentials = {}
+      elseif not inside then
+        s.credentials[decode_name(e.name):lower()] = {}
+      elseif key and value then
+        local values = s.credentials[decode_name(inside):lower()]
+        if values then
+          values[key:lower()] = value
+        end
+      end
+    elseif section == "packagesourcemapping" then
+      if tag == "clear" and not inside then
+        s.mapping = {}
+      elseif tag == "packagesource" and key then
+        mapped_feed = {}
+        s.mapping[key:lower()] = mapped_feed
+      elseif tag == "package" and e.attrs.pattern and mapped_feed then
+        table.insert(mapped_feed, e.attrs.pattern:lower())
+      end
+    elseif section == "config" and key and key:lower() == "globalpackagesfolder" and value then
+      local path = expand(value)
+      local absolute = path:match("^[/\\~]") or path:match("^%a:")
+      s.packages = absolute and path or (vim.fs.dirname(file) .. "/" .. path)
+    end
+  end
+end
+
+---@param dir string
+---@param own_only boolean?
+---@return NugetFeedConfig
+local function read_config(dir, own_only)
+  local own, near, user_file = config_files(dir)
+  ---@type NugetFeedSettings
+  local s = { names = {}, sources = {}, disabled = {}, credentials = {}, mapping = {} }
   if not uv.fs_stat(user_file) then
     -- NuGet writes this one the first time it runs
-    add_source("nuget.org", NUGET_ORG_INDEX)
+    s.names, s.sources = { "nuget.org" }, { ["nuget.org"] = { name = "nuget.org", url = NUGET_ORG_INDEX } }
   end
-  for _, file in ipairs(files) do
-    local text = xml.read(file)
-    local found = text and elements(text)
-    if not found then
-      broken = broken or file
-    end
-    for _, e in ipairs(found or {}) do
-      local section, inside = (e.path[2] or ""):lower(), e.path[3]
-      local tag, key, value = e.name:lower(), e.attrs.key, e.attrs.value
-      if section == "packagesources" then
-        if tag == "clear" then
-          order, urls = {}, {}
-        elseif tag == "remove" and key then
-          urls[key] = nil
-          order = vim.tbl_filter(function(name)
-            return name ~= key
-          end, order)
-        elseif tag == "add" and key and value then
-          add_source(key, (expand(value)))
-        end
-      elseif section == "disabledpackagesources" then
-        if tag == "clear" then
-          disabled = {}
-        elseif tag == "add" and key then
-          disabled[key:lower()] = (value or ""):lower() == "true"
-        end
-      elseif section == "packagesourcecredentials" then
-        if not inside then
-          if tag == "clear" then
-            credentials = {}
-          else
-            credentials[decode_name(e.name):lower()] = {}
-          end
-        elseif key and value then
-          credentials[decode_name(inside):lower()][key:lower()] = value
-        end
-      elseif section == "packagesourcemapping" then
-        if tag == "clear" and not inside then
-          mapping = {}
-        elseif tag == "packagesource" and key then
-          mapped_feed = {}
-          mapping[key:lower()] = mapped_feed
-        elseif tag == "package" and e.attrs.pattern and mapped_feed then
-          table.insert(mapped_feed, e.attrs.pattern:lower())
-        end
-      elseif section == "config" and key and key:lower() == "globalpackagesfolder" and value then
-        local path = expand(value)
-        local absolute = path:match("^[/\\~]") or path:match("^%a:")
-        packages = absolute and path or (vim.fs.dirname(file) .. "/" .. path)
+  local broken
+  local function merge(files, restricted)
+    for _, file in ipairs(files) do
+      -- The text may be anything: whatever goes wrong with it, the file could not be read
+      if not pcall(merge_file, s, file, restricted) then
+        broken = broken or file
       end
     end
-    mapped_feed = nil
   end
+  merge(own)
+  local own_urls = {}
+  for name, source in pairs(s.sources) do
+    own_urls[name] = normalized(source.url)
+  end
+  merge(near, own_only)
+
   local feeds = {}
-  for _, name in ipairs(order) do
-    if not disabled[name:lower()] then
-      local feed = new_feed(name, urls[name])
-      if feed.remote and not feed.nuget_org then
-        set_credentials(feed, credentials[name:lower()])
+  for _, name in ipairs(s.names) do
+    local source = s.sources[name]
+    if not s.disabled[source.name] then
+      local feed = new_feed(source.name, source.url)
+      if source.missing then
+        feed.remote, feed.nuget_org, feed.auth = false, false, nil
+        feed.problem = own_only and "its address uses an environment variable"
+          or ("its address uses the variable %s, which is not set"):format(source.missing)
+      elseif feed.remote and not feed.nuget_org then
+        if not own_only or own_urls[name] == normalized(source.url) then
+          set_credentials(feed, s.credentials[name])
+        end
       end
       table.insert(feeds, feed)
     end
   end
   return {
     feeds = feeds,
-    mapping = next(mapping) and mapping or nil,
-    packages = vim.fs.normalize(
-      uv.os_getenv("NUGET_PACKAGES") or packages or ((uv.os_homedir() or "") .. "/.nuget/packages")
-    ),
+    mapping = next(s.mapping) and s.mapping or nil,
+    packages = vim.fs.normalize(uv.os_getenv("NUGET_PACKAGES") or s.packages or (home_folder() .. "/.nuget/packages")),
     broken = broken,
     at = uv.now(),
     routes = {},
@@ -359,13 +466,15 @@ end
 
 --- What nuget.config says for a folder.
 ---@param dir string
+---@param own_only boolean? credentials only from the user's own config
 ---@return NugetFeedConfig
-function M.config(dir)
+function M.config(dir, own_only)
   dir = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p")):gsub("(.)/$", "%1")
-  local known = configs[dir]
+  local key = dir .. (own_only and "\n" or "")
+  local known = configs[key]
   if not known or uv.now() - known.at > CONFIG_MS then
-    known = read_config(dir)
-    configs[dir] = known
+    known = read_config(dir, own_only)
+    configs[key] = known
   end
   return known
 end
@@ -393,15 +502,34 @@ end
 
 ---@param dir string
 ---@param sources string[]? the `sources` option
+---@param own_only boolean? see `config`
 ---@return NugetFeed[] feeds, string? broken a config file that could not be read
-function M.list(dir, sources)
-  local conf = M.config(dir)
+function M.list(dir, sources, own_only)
+  local conf = M.config(dir, own_only)
   return in_use(conf, sources), conf.broken
 end
 
 ---------------------------------------------------------------------------
 -- The feed of a package
 ---------------------------------------------------------------------------
+
+--- Every feed a package may come from, in use or not, each address once.
+---@param conf NugetFeedConfig
+---@param used NugetFeed[]
+---@return NugetFeed[]
+local function all_feeds(conf, used)
+  local out, seen = {}, {}
+  for _, list in ipairs({ used, conf.feeds }) do
+    for _, feed in ipairs(list) do
+      local url = normalized(feed.url)
+      if not seen[url] then
+        seen[url] = true
+        table.insert(out, feed)
+      end
+    end
+  end
+  return out
+end
 
 --- The feeds package source mapping gives a package to: those with the most specific pattern,
 --- the id itself or else the longest prefix.
@@ -464,47 +592,97 @@ local function downloaded_from(conf, feeds, id)
   return nil, any
 end
 
---- The feed to ask about a package, or nil when it cannot be told or is a folder: then nothing
---- may be asked. In order: package source mapping, the feed it was downloaded from, the only
---- feed there is.
+---@param conf NugetFeedConfig
+---@param id string lower-case
+---@param sources string[]?
+---@return NugetFeed? feed, NugetNoFeed? why
+local function route(conf, id, sources)
+  local used = in_use(conf, sources)
+  -- What makes a feed the only one is what is configured: leaving a feed out of `sources` does
+  -- not make its packages come from the others
+  local candidates = all_feeds(conf, used)
+  if conf.mapping then
+    candidates = all_feeds({ feeds = {} }, mapped(conf.mapping, vim.list_extend(vim.list_slice(used), conf.feeds), id))
+  end
+  local feed, downloaded
+  if not (conf.mapping and #candidates == 1) then
+    feed, downloaded = downloaded_from(conf, candidates, id)
+  end
+  if not feed and not downloaded and #candidates == 1 then
+    feed = candidates[1]
+  end
+  if not feed then
+    return nil, "unknown"
+  elseif not vim.tbl_contains(used, feed) then
+    return nil, "unknown"
+  elseif not feed.remote then
+    return nil, "folder"
+  end
+  return feed
+end
+
+--- The feed to ask about a package. Nil when nothing may be asked, and then `why` says the
+--- reason: the feed cannot be told or is not in use, it is a folder, or a config file cannot be
+--- read. In order: package source mapping, the feed it was downloaded from, the only feed there is
+--- (when it was not downloaded from somewhere else).
 ---@param id string
 ---@param dir string folder whose nuget.config applies: the project's
 ---@param sources string[]? the `sources` option
----@return NugetFeed?
-function M.of(id, dir, sources)
-  local conf = M.config(dir)
+---@param own_only boolean? see `config`
+---@return NugetFeed? feed, NugetNoFeed? why
+function M.of(id, dir, sources, own_only)
+  local conf = M.config(dir, own_only)
+  if conf.broken then
+    return nil, "config"
+  end
   -- The id ends up in a path and in a URL
-  if conf.broken or id == "" or id:find("[/\\%s?#%%]") or id:find("..", 1, true) then
-    return nil
+  if id == "" or id:find("[/\\%s?#%%]") or id:find("..", 1, true) then
+    return nil, "unknown"
   end
   id = id:lower()
   local key = id .. "|" .. table.concat(sources or {}, "|")
-  if conf.routes[key] == nil then
-    local feeds = in_use(conf, sources)
-    if conf.mapping then
-      feeds = mapped(conf.mapping, feeds, id)
-    end
-    local feed, downloaded
-    if not (conf.mapping and #feeds == 1) then
-      feed, downloaded = downloaded_from(conf, feeds, id)
-    end
-    if not feed and not downloaded and #feeds == 1 then
-      feed = feeds[1]
-    end
-    conf.routes[key] = feed and feed.remote and feed or false
+  if not conf.routes[key] then
+    local feed, why = route(conf, id, sources)
+    conf.routes[key] = { feed = feed, why = why }
   end
-  return conf.routes[key] or nil
+  return conf.routes[key].feed, conf.routes[key].why
 end
 
---- The feed a search result names.
+--- The feed a search result names: dotnet gives the name, or the URL of a source without one.
 ---@param name string
 ---@param dir string
 ---@param sources string[]?
 ---@return NugetFeed?
 function M.named(name, dir, sources)
+  local url = normalized(new_feed(name, name).url)
   return vim.iter((M.list(dir, sources))):find(function(feed)
-    return feed.remote and feed.name:lower() == name:lower()
+    return feed.remote and (feed.name:lower() == name:lower() or normalized(feed.url) == url)
   end)
+end
+
+--- What tells the answers of a feed from those of another one, or of the same with other
+--- credentials. In memory only: it holds the credentials.
+---@param feed NugetFeed
+---@return string
+function M.key(feed)
+  return feed.url .. "\n" .. (feed.auth or "") .. "\n"
+end
+
+--- Why nothing is known about a package, for the user.
+---@param why NugetNoFeed|"denied"|"failed"
+---@param feed NugetFeed?
+---@return string
+function M.explain(why, feed)
+  if why == "folder" then
+    return "Its feed is a folder, which only dotnet reads"
+  elseif why == "config" then
+    return "nuget.config could not be read: see :checkhealth nuget"
+  elseif why == "denied" then
+    return ("%s does not let nuget.nvim in: see :checkhealth nuget"):format(feed and feed.label or "Its feed")
+  elseif why == "failed" then
+    return ("%s could not be reached: r to try again"):format(feed and feed.label or "Its feed")
+  end
+  return "Its feed is not known: restore it, or map it in nuget.config"
 end
 
 ---------------------------------------------------------------------------
@@ -548,11 +726,12 @@ function M.get_json(feed, url, cb)
   end)
 end
 
---- The service index of a feed, asked once for the session. A failure is kept for a while.
+--- The service index of a feed, asked once for the session. A feed that could not be reached is
+--- asked again after a while; a refusal is kept until a refresh.
 ---@param feed NugetFeed
 ---@param cb fun(index: NugetFeedIndex)
 local function service_index(feed, cb)
-  local key = feed.url .. "\n" .. (feed.auth or "")
+  local key = M.key(feed)
   local known = indexes[key]
   if known and (known.err ~= "failed" or uv.now() - known.at < RETRY_MS) then
     return cb(known)
@@ -621,22 +800,70 @@ function M.resource(feed, kind, cb)
   end)
 end
 
---- Whether a feed answers the quick checks, for `:checkhealth`: nil when it does, else why not.
+--- Up to `limit` packages in the global packages folder that come from a feed.
 ---@param feed NugetFeed
----@param cb fun(why: string?)
-function M.probe(feed, cb)
-  M.resource(feed, "packages", function(_, err)
-    if err == "denied" then
-      local why = feed.auth_problem
-        or (feed.auth and "the feed refused its credentials")
-        or "nuget.config has no credentials for it (credential providers are not used)"
-      return cb(why)
+---@param dir string
+---@param sources string[]?
+---@param limit integer
+---@return string[]
+local function samples(feed, dir, sources, limit)
+  local out = {}
+  for id in vim.fs.dir(M.config(dir).packages) do
+    if #out == limit then
+      break
     end
-    cb(
-      err == "missing" and "it is not a NuGet V3 feed"
-        or err and "it could not be reached, or did not answer as a NuGet V3 feed"
-        or nil
-    )
+    local found = M.of(id, dir, sources)
+    -- The only feed there is gets every id: that one of its packages was downloaded matters
+    if found and M.key(found) == M.key(feed) then
+      table.insert(out, id)
+    end
+  end
+  return out
+end
+
+--- Whether a feed answers, for `:checkhealth`: its service index, then the versions of a few
+--- packages downloaded from it. Nothing is said when all is well.
+---@param feed NugetFeed
+---@param dir string
+---@param sources string[]?
+---@param cb fun(why: string?, no_details: string?) why it cannot be asked; why only details are missing
+function M.probe(feed, dir, sources, cb)
+  local function refused()
+    return feed.auth_problem
+      or (feed.auth and "the feed refused its credentials")
+      or "nuget.config has no credentials for it (credential providers are not used)"
+  end
+  local function elsewhere(base)
+    local scheme, host = origin(base)
+    local feed_scheme, feed_host = origin(feed.url)
+    return feed.auth ~= nil and (scheme ~= feed_scheme or host ~= feed_host)
+  end
+  M.resource(feed, "packages", function(base, err)
+    if err == "denied" then
+      return cb(refused())
+    elseif err == "missing" then
+      return cb("its address has no NuGet V3 index, or one that does not list package versions")
+    elseif not base then
+      return cb("it could not be reached, or did not answer as a NuGet V3 feed")
+    end
+    M.resource(feed, "metadata", function(metadata)
+      local no_details = not metadata and "it does not offer package metadata" or nil
+      local ids = samples(feed, dir, sources, 3)
+      local function try(i, last)
+        if not ids[i] then
+          return cb(last, no_details)
+        end
+        M.get(feed, base .. ids[i] .. "/index.json", function(body, get_err)
+          if body or get_err == "missing" then
+            return cb(nil, no_details)
+          elseif get_err == "denied" and elsewhere(base) then
+            return cb("its packages are on another host, which is not sent the credentials")
+          end
+          try(i + 1, get_err == "denied" and refused() or "its packages could not be read")
+        end)
+      end
+      try(1)
+    end)
   end)
 end
 

@@ -159,31 +159,33 @@ local function fetch_tags(repo, cb)
   end
 end
 
-local function key_of(id, from, to)
-  return ("%s@%s...%s"):format(id, from or "", to):lower()
+local function key_of(id, from, to, feed)
+  return feeds.key(feed) .. ("%s@%s...%s"):format(id, from or "", to):lower()
 end
 
 --- The answer `fetch` already has, if any.
 ---@param id string
 ---@param from string?
 ---@param to string
+---@param feed NugetFeed?
 ---@return NugetChanges?
-function M.cached(id, from, to)
-  return cache[key_of(id, from, to)]
+function M.cached(id, from, to, feed)
+  return feed and cache[key_of(id, from, to, feed)] or nil
 end
 
 --- Links to what changed in `id` from one version to another. `failed` says something could not
---- be reached: what was found is still given, and the next call asks again.
+--- be reached: what was found is still given, and the next call asks again. `why` says that
+--- nothing was looked up, because the feed is not known or does not let us in.
 ---@param id string
 ---@param from string? nil when the installed version cannot be read: then nothing is compared
 ---@param to string
----@param cb fun(changes: NugetChanges?, failed: boolean?)
+---@param cb fun(changes: NugetChanges?, failed: boolean?, why: "unknown"|"denied"|nil)
 ---@param feed NugetFeed? the package's, from `feeds.of`; without it nothing is asked
 function M.fetch(id, from, to, cb, feed)
   if not feed then
-    return cb({})
+    return cb(nil, false, "unknown")
   end
-  local key = key_of(id, from, to)
+  local key = key_of(id, from, to, feed)
   if cache[key] then
     return cb(cache[key])
   end
@@ -192,22 +194,23 @@ function M.fetch(id, from, to, cb, feed)
     return
   end
   waiting[key] = { cb }
-  local function done(changes, failed)
-    if not failed then
-      cache[key] = changes
+  -- A refresh meanwhile starts new tables: this answer stays with the old ones
+  local store, queue = cache, waiting
+  local function done(changes, failed, why)
+    if not failed and not why then
+      store[key] = changes
     end
-    local cbs = waiting[key] or {}
-    waiting[key] = nil
+    local cbs = queue[key] or {}
+    queue[key] = nil
     for _, fn in ipairs(cbs) do
-      fn(changes, failed)
+      fn(changes, failed, why)
     end
   end
 
   local name, version = id:lower(), to:gsub("%+.*$", ""):lower()
   local function read(text, err)
     if not text then
-      local failed = err == "failed"
-      return done(not failed and {} or nil, failed)
+      return done(err == "missing" and {} or nil, err == "failed", err == "denied" and "denied" or nil)
     elseif not text:find("<package[%s>]") then
       -- A proxy or a login page answering for the feed
       return done(nil, true)
@@ -244,7 +247,7 @@ function M.fetch(id, from, to, cb, feed)
 end
 
 function M.clear_cache()
-  cache, tags_cache = {}, {}
+  cache, waiting, tags_cache = {}, {}, {}
 end
 
 return M

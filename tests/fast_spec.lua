@@ -193,8 +193,8 @@ describe("nuget.org requests", function()
   local function serve(responses)
     calls = {}
     ---@diagnostic disable-next-line: duplicate-set-field
-    vim.system = function(cmd, _, on_exit)
-      local url = cmd[#cmd]
+    vim.system = function(_, opts, on_exit)
+      local url = opts.stdin:match('url = "(.-)"')
       table.insert(calls, url)
       local r = responses[url] or { code = 6 }
       vim.defer_fn(function()
