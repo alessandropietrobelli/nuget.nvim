@@ -43,6 +43,9 @@ Serilog                      3.0.0, 2.10.0 ↑ 4.4.0 major · 2.12.0 minor ≠
 - **In project files** — optionally, the latest version, vulnerabilities and deprecation at the
   end of each package line of a `.csproj`, `.fsproj`, `.vbproj` or `Directory.*.props` /
   `.targets`, and the package under the cursor updated right there
+- **Private feeds** — GitHub Packages, ProGet, BaGet and other NuGet V3 feeds get the same details
+  and quick update checks, with the credentials in your `NuGet.Config`; each package is asked about
+  only on the feed it comes from, see [Private feeds](#private-feeds)
 
 ## How it works
 

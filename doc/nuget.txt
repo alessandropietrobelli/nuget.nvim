@@ -1,5 +1,5 @@
 *nuget.txt* NuGet package manager: browse, update, consolidate and audit a .NET solution
-                           For Neovim >= 0.10    Last change: 2026 November 14
+                           For Neovim >= 0.10    Last change: 2026 December 26
 
 ==============================================================================
 Table of Contents                                    *nuget-table-of-contents*
@@ -51,6 +51,10 @@ one referenced at different versions across projects, a deprecated one:
 - **In project files** — optionally, the latest version, vulnerabilities and deprecation at the
     end of each package line of a `.csproj`, `.fsproj`, `.vbproj` or `Directory.*.props` /
     `.targets`, and the package under the cursor updated right there
+- **Private feeds** — GitHub Packages, ProGet, BaGet and other NuGet V3 feeds
+    get the same details and quick update checks, with the credentials in your
+    `NuGet.Config`; each package is asked about only on the feed it comes
+    from, see |nuget-usage-private-feeds|
 
 
 ==============================================================================
