@@ -6,6 +6,8 @@ local feeds = require("nuget.feeds")
 local nuget = require("nuget")
 local nuget_health = require("nuget.health")
 local registry = require("nuget.registry")
+-- Loaded before a test changes the working directory
+require("nuget.inline")
 
 local uv = vim.uv or vim.loop
 local VARS = {
@@ -380,6 +382,19 @@ describe("credentials", function()
     config(TWO .. secret, user_file)
     config("")
     assert.equals("me:t0ken", auth(true))
+    -- The project calls the same feed something else, and the user has credentials for that name
+    local renamed = '<packageSources><clear /><add key="work" value="%s" /></packageSources>'
+    config(TWO .. (secret:gsub("private>", "work>")), user_file)
+    config(renamed:format(PRIVATE))
+    assert.equals("me:t0ken", feeds.list(root .. "/src", nil, true)[1].auth)
+    config(renamed:format("https://evil.example/index.json"))
+    assert.is_nil(feeds.list(root .. "/src", nil, true)[1].auth)
+    -- Those of one of the user's feeds do not go to another one
+    local other = '<packageSources><add key="other" value="https://other.example/index.json" /></packageSources>'
+    config(TWO:gsub("</packageSources>", other:match("<add.-/>") .. "</packageSources>") .. secret, user_file)
+    config('<packageSources><add key="private" value="https://other.example/index.json" /></packageSources>')
+    assert.is_nil(auth(true))
+    config(TWO .. secret, user_file)
     -- The project gives the user's feed another address
     config('<packageSources><add key="private" value="https://evil.example/index.json" /></packageSources>')
     assert.is_nil(auth(true))
@@ -743,7 +758,7 @@ describe("a private feed", function()
       assert.equals("warn Feed private is not asked directly: the feed refused its credentials", check("wrong"))
       assert.matches("^ok Feed private: asked directly for details only: .*`fast` is off", check(nil, { fast = false }))
       assert.matches("for updates only", check(nil, { details = { fetch = false } }))
-      assert.matches("not asked with credentials for project files", check(nil, { inline = { enabled = true } }))
+      assert.matches("no credentials for project files", check(nil, { inline = { enabled = true } }))
     end)
 
     it("is tried with its packages, not only its index", function()

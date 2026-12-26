@@ -245,8 +245,9 @@ comes first. Credential providers (Azure Artifacts), encrypted passwords and any
 authentication are not used: packages from those feeds keep going through `dotnet` alone.
 
 Project files are stricter, because opening a file should be safe in a repository you have not
-looked at: there, only the credentials in your own `NuGet.Config` are used, and only for the
-address that file gives. Those in the repository's `nuget.config` are used in the window alone.
+looked at: there, only the credentials in your own `NuGet.Config` are used, and only for feeds
+whose address that file lists too, under any name. Those in the repository's `nuget.config` are
+used in the window alone.
 
 If you set `sources`, keep nuget.org among them: without it the quick checks are off for every
 feed. Its vulnerability database is always downloaded whole, so no package id is sent for it.

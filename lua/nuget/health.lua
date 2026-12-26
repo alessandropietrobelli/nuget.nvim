@@ -54,6 +54,7 @@ function M.check_feeds(config, projects)
 
   local advice = config.verify.outdated and "Its updates come from `dotnet list package --outdated`"
     or "Turn on `verify.outdated` to see the updates of its packages"
+  local inline = config.inline.enabled or require("nuget.inline").is_enabled()
   local own = {}
   for _, feed in ipairs((feeds.list(cwd, config.sources, true))) do
     own[feed.name:lower()] = feed
@@ -77,9 +78,9 @@ function M.check_feeds(config, projects)
         health.info(("%s: no details or deprecations, %s"):format(name, answer.no_details))
       end
       local same = own[feed.name:lower()]
-      if config.inline.enabled and feed.auth and not (same and same.auth == feed.auth) then
+      if inline and feed.auth and not (same and same.auth == feed.auth) then
         health.info(
-          name .. ": not asked with credentials for project files, which only use those in your own NuGet.Config"
+          name .. ": no credentials for project files, which only use your own NuGet.Config, for the feeds it lists"
         )
       end
     end

@@ -11,8 +11,8 @@
 --
 -- Opening a project file must be safe in a repository nobody has looked at, and its nuget.config
 -- could name any server and ask for any environment variable. So for the versions in project
--- files (`own_only`) only the user's own config gives credentials, and only to the address it
--- gives itself. The window runs dotnet, which follows the repository's config anyway.
+-- files (`own_only`) only the user's own config gives credentials, and only to the addresses it
+-- lists itself. The window runs dotnet, which follows the repository's config anyway.
 local fast = require("nuget.fast")
 local semver = require("nuget.semver")
 local xml = require("nuget.xml")
@@ -431,9 +431,16 @@ local function read_config(dir, own_only)
     end
   end
   merge(own)
-  local own_urls = {}
+  local own_urls, own_url_of = {}, {}
   for name, source in pairs(s.sources) do
-    own_urls[name] = normalized(source.url)
+    local url = normalized(source.url)
+    own_urls[url], own_url_of[name] = true, url
+  end
+  --- Whether the user's credentials for a name may go to an address: one the user's config lists,
+  --- also under another name (a repository often has its own for the same feed), but not the
+  --- address of a feed for the credentials of another.
+  local function is_own(name, url)
+    return own_urls[url] == true and (own_url_of[name] or url) == url
   end
   merge(near, own_only)
 
@@ -447,7 +454,7 @@ local function read_config(dir, own_only)
         feed.problem = own_only and "its address uses an environment variable"
           or ("its address uses the variable %s, which is not set"):format(source.missing)
       elseif feed.remote and not feed.nuget_org then
-        if not own_only or own_urls[name] == normalized(source.url) then
+        if not own_only or is_own(name, normalized(source.url)) then
           set_credentials(feed, s.credentials[name])
         end
       end
