@@ -164,7 +164,7 @@ end
 --- let us see, or could not be asked about, go to `opts.on_failed`.
 ---@param ids string[]
 ---@param opts NugetLatestOpts
----@param on_result fun(id: string, latest: string, versions: string[])
+---@param on_result fun(id: string, latest: string?, versions: string[])
 ---@param on_done fun()
 ---@return {cancel: fun()}
 function M.latest(ids, opts, on_result, on_done)
@@ -186,7 +186,7 @@ function M.latest(ids, opts, on_result, on_done)
           return type(v) == "string" and semver.parse(v) ~= nil
         end, type(data.versions) == "table" and data.versions or {})
       local latest = versions and semver.max(versions, opts.prerelease)
-      if latest then
+      if versions and #versions > 0 then
         on_result(id, latest, versions)
       elseif err and err ~= "missing" and opts.on_failed then
         opts.on_failed(id, err)

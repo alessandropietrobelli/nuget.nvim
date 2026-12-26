@@ -416,6 +416,8 @@ function M.details(item, s, width)
     if safe then
       b:add({ { "Same major ", "NugetLabel" }, { safe, "NugetVersion" } })
     end
+  elseif pkg and not s.prerelease and pkg.available and #pkg.available > 0 and not semver.max(pkg.available, false) then
+    b:add({ { "Only prerelease versions are available", "NugetMuted" } })
   end
   if result and result.source then
     b:add({ { "Source ", "NugetLabel" }, { result.source, "NugetSource" } })

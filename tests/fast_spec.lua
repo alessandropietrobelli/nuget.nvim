@@ -268,6 +268,27 @@ describe("nuget.org requests", function()
     assert.equals(3, #calls, "a package whose feed is not known is not asked about")
   end)
 
+  it("keeps the versions from a feed even when they are all prereleases", function()
+    serve({
+      [fast.flat_container .. "preview/index.json"] = { status = "200", body = '{"versions":["1.0.0-preview"]}' },
+    })
+    local result
+    fast.latest({ "Preview" }, {
+      prerelease = false,
+      concurrency = 1,
+      feed_of = function()
+        return require("nuget.feeds").nuget_org
+      end,
+    }, function(id, latest, versions)
+      result = { id = id, latest = latest, versions = versions }
+    end, function() end)
+
+    assert.is_true(vim.wait(1000, function()
+      return result ~= nil
+    end, 10))
+    assert.same({ id = "Preview", versions = { "1.0.0-preview" } }, result)
+  end)
+
   it("downloads the vulnerability database once for callers asking together, and again after a failure", function()
     local index = fast.vulnerability_index
     serve({ [index] = { status = "503" } })

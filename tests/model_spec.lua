@@ -54,6 +54,43 @@ describe("model", function()
     assert.is_nil(m.packages["microsoft.azure.storage.blob"].latest)
   end)
 
+  it("does not treat an unavailable latest version as a version number", function()
+    local report = fixture("list_outdated.json")
+    for _, project in ipairs(report.projects) do
+      project.frameworks[1].topLevelPackages[1].latestVersion = "Not found at the sources"
+    end
+    local m = model.new()
+    model.apply(m, "plain", fixture("list_plain.json"))
+    model.apply(m, "outdated", report)
+
+    assert.is_nil(m.packages["newtonsoft.json"].latest)
+    assert.equals("4.4.0", m.packages.serilog.latest)
+  end)
+
+  it("keeps a valid quick result when the outdated report could not supply a version", function()
+    local report = fixture("list_outdated.json")
+    for _, project in ipairs(report.projects) do
+      local packages = project.frameworks[1].topLevelPackages
+      packages[1].latestVersion = "Not found at the sources"
+      table.remove(packages, 2)
+    end
+    for _, hint_first in ipairs({ true, false }) do
+      local m = model.new()
+      model.apply(m, "plain", fixture("list_plain.json"))
+      if hint_first then
+        model.hint_latest(m, "Newtonsoft.Json", "13.0.4")
+        model.hint_latest(m, "Serilog", "4.4.0")
+      end
+      model.apply(m, "outdated", report)
+      if not hint_first then
+        model.hint_latest(m, "Newtonsoft.Json", "13.0.4")
+        model.hint_latest(m, "Serilog", "4.4.0")
+      end
+      assert.equals("13.0.4", m.packages["newtonsoft.json"].latest)
+      assert.is_nil(m.packages.serilog.latest)
+    end
+  end)
+
   it("finds the projects to update", function()
     local m = solution_model()
     local paths = model.projects_below(m.packages["newtonsoft.json"], "13.0.1")
