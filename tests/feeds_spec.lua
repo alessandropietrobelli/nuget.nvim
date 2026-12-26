@@ -270,13 +270,12 @@ describe("a private feed", function()
   end)
 
   local function feed(password)
+    local source = ('<add key="private" value="%s/index.json" />'):format(base)
+    local user = '<add key="Username" value="me" />'
+    local secret = ('<add key="ClearTextPassword" value="%s" />'):format(password or "s3&quot;cr\\et")
     config(
-      ('<packageSources><add key="private" value="%s/index.json" /></packageSources><packageSourceCredentials><private>'):format(
-        base
-      )
-        .. '<add key="Username" value="me" /><add key="ClearTextPassword" value="'
-        .. (password or "s3&quot;cr\\et")
-        .. '" /></private></packageSourceCredentials>'
+      ("<packageSources>%s</packageSources>"):format(source)
+        .. ("<packageSourceCredentials><private>%s%s</private></packageSourceCredentials>"):format(user, secret)
     )
     return feeds.of("My.Package", root .. "/src")
   end
