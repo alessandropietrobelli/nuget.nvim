@@ -424,9 +424,20 @@ describe("window", function()
     end)
 
     after_each(function()
+      ui.close()
       changes.fetch, registry.fetch = fetch, metadata
       vim.ui.open, vim.ui.select, vim.notify = open, select, notify
     end)
+
+    local function details()
+      return table.concat(vim.api.nvim_buf_get_lines(ui.state().layout.details.buf, 0, -1, false), "\n")
+    end
+
+    local function move(row)
+      local list = ui.state().layout.list
+      vim.api.nvim_win_set_cursor(list.win, { row, 0 })
+      vim.api.nvim_exec_autocmds("CursorMoved", { buffer = list.buf })
+    end
 
     local function settled()
       require("nuget").open({ tab = "updates" })
@@ -439,8 +450,11 @@ describe("window", function()
     it("asks from the lowest installed version, and c opens the only link", function()
       settled()
       assert.equals("Newtonsoft.Json 12.0.1 13.0.4", asked[#asked])
-      ui.actions.open_changes()
+      assert.matches("Notes   https://example%.com/notes", details())
+      vim.api.nvim_set_current_win(ui.state().layout.list.win)
+      vim.api.nvim_feedkeys("c", "xt", false)
       assert.same({ "https://example.com/notes" }, opened)
+      assert.same({}, messages)
     end)
 
     it("asks which one to open when there is a comparison too", function()
@@ -455,20 +469,99 @@ describe("window", function()
 
     it("does not ask for a package the cursor only passes over", function()
       settled()
-      local s = ui.state()
       asked = {}
       for _, row in ipairs({ 2, 1, 2 }) do
-        vim.api.nvim_win_set_cursor(s.layout.list.win, { row, 0 })
-        vim.api.nvim_exec_autocmds("CursorMoved", { buffer = s.layout.list.buf })
+        move(row)
+        vim.wait(20)
       end
       assert.same({}, asked)
       ui.actions.open_changes()
       assert.matches("Still looking for the release notes of Serilog", messages[#messages])
-      vim.wait(600)
+      assert.is_true(vim.wait(2000, function()
+        return #asked > 0
+      end, 10))
       for _, a in ipairs(asked) do
         assert.equals("Serilog 2.10.0 4.4.0", a)
       end
-      assert.is_true(#asked > 0)
+    end)
+
+    it("drops an answer for a package the cursor has left", function()
+      local pending = {}
+      changes.fetch = function(id, _, _, cb)
+        table.insert(asked, id)
+        table.insert(pending, cb)
+      end
+      settled()
+      move(2)
+      for _, cb in ipairs(pending) do
+        cb({ notes_url = "https://example.com/json" })
+      end
+      assert.not_matches("example%.com/json", details())
+      ui.actions.open_changes()
+      assert.same({}, opened)
+    end)
+
+    it("shows at once the links it already has", function()
+      local cached = changes.cached
+      changes.cached = function()
+        return { notes_url = "https://example.com/cached" }
+      end
+      require("nuget").open({ tab = "updates" })
+      wait_loaded()
+      local text = details()
+      changes.cached = cached
+      assert.matches("example%.com/cached", text)
+      assert.same({}, asked)
+    end)
+
+    it("asks again after r", function()
+      answer = { nil, true }
+      settled()
+      local cleared, clear = 0, changes.clear_cache
+      changes.clear_cache = function()
+        cleared = cleared + 1
+        clear()
+      end
+      ui.actions.refresh()
+      changes.clear_cache = clear
+      assert.equals(1, cleared)
+      ui.actions.open_changes()
+      assert.matches("Still looking", messages[#messages])
+      wait_loaded()
+    end)
+
+    it("opens the notes and says so when the tags could not be read", function()
+      answer = { { notes_url = "https://example.com/notes" }, true }
+      settled()
+      ui.actions.open_changes()
+      assert.same({ "https://example.com/notes" }, opened)
+      assert.matches("Could not read the tags", messages[#messages])
+    end)
+
+    it("asks nothing with details.fetch off", function()
+      require("nuget").setup({ solution = dir .. "/A.sln", fast = false, details = { fetch = false } })
+      require("nuget").open({ tab = "updates" })
+      wait_loaded()
+      vim.wait(400)
+      assert.same({}, asked)
+      ui.actions.open_changes()
+      assert.matches("details%.fetch", messages[#messages])
+    end)
+
+    it("says when a package has no newer version, or is not installed", function()
+      require("nuget").open({ tab = "installed" })
+      local s = wait_loaded()
+      vim.wait(400)
+      asked = {}
+      move(1)
+      assert.matches("Microsoft%.Azure%.Storage%.Blob", vim.api.nvim_buf_get_lines(s.layout.list.buf, 0, 1, false)[1])
+      ui.actions.open_changes()
+      assert.matches("Storage%.Blob has no newer version", messages[#messages])
+      s.model.packages["microsoft.azure.storage.blob"].projects = {}
+      ui.actions.open_changes()
+      assert.matches("is not installed directly", messages[#messages])
+      vim.wait(400)
+      assert.same({}, asked)
     end)
 
     it("says when the release notes could not be looked for, or there are none", function()

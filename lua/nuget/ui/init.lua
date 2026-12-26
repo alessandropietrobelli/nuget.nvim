@@ -1505,7 +1505,7 @@ function actions.open_advisory()
 end
 
 --- Open the release notes of the selected package's update, or the comparison with the installed
---- version; a choice when there are both.
+--- version (the lowest one, when projects differ); a choice when there are both.
 function actions.open_changes()
   local item = current_item()
   if not item then
@@ -1513,7 +1513,9 @@ function actions.open_changes()
   elseif not S.config.details.fetch then
     return notify("Release notes need `details.fetch`", vim.log.levels.WARN)
   elseif not updatable(item) then
-    return notify("No newer version of " .. item_id() .. " to compare with")
+    local pkg = S.model.packages[item_id():lower()]
+    local installed = pkg and model.is_direct(pkg)
+    return notify(item_id() .. (installed and " has no newer version" or " is not installed directly in any project"))
   end
   local found = S.changes or {}
   local choices = {}
@@ -1533,6 +1535,9 @@ function actions.open_changes()
     end
   elseif #choices == 1 then
     vim.ui.open(choices[1].url)
+    if S.changes_state == "failed" then
+      notify("Could not read the tags on GitHub to compare the versions (r to try again)")
+    end
   else
     vim.ui.select(choices, {
       prompt = "What changed in " .. item_id(),

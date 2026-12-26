@@ -33,6 +33,7 @@ describe("release notes", function()
       <releaseNotes>Faster &amp; smaller</releaseNotes>
       <repository type="git" url="https://github.com/a/b.git" commit="123" />]])
     assert.same({ notes = "Faster & smaller", repository = "https://github.com/a/b" }, nuspec)
+    assert.equals("Faster", changes.parse_nuspec("<releaseNotes><![CDATA[Faster]]></releaseNotes>").notes)
     -- The project site stands in for a repository
     assert.equals(
       "https://github.com/a/c",
@@ -47,24 +48,38 @@ describe("release notes", function()
     assert.equals("release-1.2.3", changes.find_tag({ "release-1.2.3" }, "A.B", "1.2.3"))
     assert.equals("A.B_1.2.3", changes.find_tag({ "v1.2.3", "A.B_1.2.3", "A.C_1.2.3" }, "a.b", "1.2.3"))
     assert.equals("v1.2.3-rc.1", changes.find_tag({ "v1.2.3", "v1.2.3-rc.1" }, "A.B", "1.2.3-rc.1"))
+    assert.equals("v1.2.3", changes.find_tag({ "release-1.2.3", "v1.2.3" }, "A.B", "1.2.3"))
+    -- "3.0" as a project may write it, and the legacy fourth number
+    assert.equals("v3.0.0", changes.find_tag({ "v3.0.0" }, "A.B", "3.0"))
+    assert.equals("1.2.3.4", changes.find_tag({ "1.2.3.4" }, "A.B", "1.2.3.4"))
+    assert.is_nil(changes.find_tag({ "1.2.3.0" }, "A.B", "1.2.3"))
+    assert.is_nil(changes.find_tag({ "v1.2.3" }, "A.B", "1.2.3", true))
+    assert.equals("A.B-1.2.3", changes.find_tag({ "A.B-1.2.3" }, "A.B", "1.2.3", true))
     -- A moving major tag, another package's, a prerelease of the version
     assert.is_nil(changes.find_tag({ "v1", "core-1.0.0", "v1.0.0-rc.1" }, "A.B", "1.0.0"))
   end)
 end)
 
 describe("fetching release notes", function()
-  local system, calls, nuspec, tags
+  local system, calls, nuspec, tags, git, missing
 
   before_each(function()
     system = vim.system
-    calls = {}
+    calls, git, missing = {}, nil, {}
     changes.clear_cache()
     nuspec = { status = "200", body = '<repository url="https://github.com/a/b" />' }
     tags = { code = 0, stdout = "1\trefs/tags/v1.0.0\n2\trefs/tags/v2.0.0\n" }
     ---@diagnostic disable-next-line: duplicate-set-field
-    vim.system = function(cmd, _, on_exit)
+    vim.system = function(cmd, opts, on_exit)
+      if missing[cmd[1]] then
+        error("ENOENT: no such file or directory (cmd): '" .. cmd[1] .. "'")
+      end
       table.insert(calls, cmd[1] .. " " .. cmd[#cmd])
-      local result = cmd[1] == "git" and tags or { code = 0, stdout = nuspec.body .. "\n" .. nuspec.status }
+      if cmd[1] == "git" then
+        git = { cmd = cmd, opts = opts }
+      end
+      local body = nuspec.raw or ("<package>" .. nuspec.body .. "</package>")
+      local result = cmd[1] == "git" and tags or { code = 0, stdout = body .. "\n" .. nuspec.status }
       vim.defer_fn(function()
         on_exit(result)
       end, 10)
@@ -117,6 +132,70 @@ describe("fetching release notes", function()
     nuspec.body = "<releaseNotes>Fixes:\n- a crash (https://github.com/a/b/issues/1)</releaseNotes>"
       .. '<repository url="https://github.com/a/b" />'
     assert.equals("https://github.com/a/b/releases", fetch(nil).notes_url)
+    for _, notes in ipairs({
+      "See https://example.com/a and https://example.com/b",
+      "- Fixed ranking [Issue #1221](https://github.com/a/b/issues/1221)",
+      "Fixed by https://github.com/a/b/pull/7",
+    }) do
+      changes.clear_cache()
+      nuspec.body = "<releaseNotes>" .. notes .. "</releaseNotes>" .. '<repository url="https://github.com/a/b" />'
+      assert.equals("https://github.com/a/b/releases", fetch(nil).notes_url, notes)
+    end
+  end)
+
+  it("compares nothing in a repository that numbers its tags apart from its packages", function()
+    nuspec.body = '<repository url="https://github.com/aws/aws-sdk-net" />'
+    assert.is_nil(fetch("1.0.0").compare_url)
+  end)
+
+  it("answers callers asking together with one request", function()
+    local answers = 0
+    for _ = 1, 2 do
+      changes.fetch("My.Package", "1.0.0", "2.0.0", function(found)
+        assert.is_not_nil(found.compare_url)
+        answers = answers + 1
+      end)
+    end
+    assert.is_true(vim.wait(1000, function()
+      return answers == 2
+    end, 5))
+    assert.equals(2, #calls)
+  end)
+
+  it("leaves build metadata out of the request, and encodes the tags", function()
+    tags.stdout = "1\trefs/tags/My.Package@1.0.0\n2\trefs/tags/My.Package@2.0.0+b1\n"
+    local found = fetch("1.0.0", "2.0.0+b1")
+    assert.matches("/2%.0%.0/my%.package%.nuspec$", calls[1])
+    assert.equals("https://github.com/a/b/compare/My.Package%401.0.0...My.Package%402.0.0%2Bb1", found.compare_url)
+  end)
+
+  it("never lets git ask for credentials, or run forever", function()
+    fetch("1.0.0")
+    assert.is_true(vim.tbl_contains(git.cmd, "credential.helper="))
+    assert.is_true(vim.tbl_contains(git.cmd, "--refs"))
+    assert.equals("0", git.opts.env.GIT_TERMINAL_PROMPT)
+    assert.is_true(git.opts.timeout > 0)
+  end)
+
+  it("answers without curl, and keeps the notes without git", function()
+    missing = { curl = true }
+    for _ = 1, 2 do
+      local found, failed = fetch("1.0.0")
+      assert.is_nil(found)
+      assert.is_true(failed)
+    end
+    missing = { git = true }
+    local found, failed = fetch("1.0.0")
+    assert.same({ notes_url = "https://github.com/a/b/releases" }, found)
+    assert.is_true(failed)
+  end)
+
+  it("does not take a proxy's page for a package without notes", function()
+    nuspec.raw = "<html><body>Sign in</body></html>"
+    local found, failed = fetch("1.0.0")
+    assert.is_nil(found)
+    assert.is_true(failed)
+    assert.is_nil(changes.cached("My.Package", "1.0.0", "2.0.0"))
   end)
 
   it("links the notes on nuget.org when there is no GitHub repository", function()

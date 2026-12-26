@@ -15,13 +15,13 @@ M.vulnerability_index = "https://api.nuget.org/v3/vulnerabilities/index.json"
 local SEVERITY = { [0] = "Low", [1] = "Moderate", [2] = "High", [3] = "Critical" }
 
 --- GET a document. On failure `err` says why: "missing" when the server answered 404 (the package
---- or version is not there), "failed" for anything else (no network, a timeout, a server error),
+--- or version is not there), "failed" for anything else (no curl, no network, a server error),
 --- which is worth asking again later.
 ---@param url string
 ---@param cb fun(body: string?, err: "missing"|"failed"|nil)
 function M.get(url, cb)
   local cmd = { "curl", "-sL", "--compressed", "--max-time", "20", "-w", "\n%{http_code}", url }
-  vim.system(cmd, { text = true }, function(result)
+  local spawned = pcall(vim.system, cmd, { text = true }, function(result)
     vim.schedule(function()
       local body, status = (result.stdout or ""):match("^(.*)\n(%d%d%d)$")
       if result.code ~= 0 or not status then
@@ -34,6 +34,12 @@ function M.get(url, cb)
       cb(body)
     end)
   end)
+  -- vim.system raises when curl is not installed
+  if not spawned then
+    vim.schedule(function()
+      cb(nil, "failed")
+    end)
+  end
 end
 
 --- GET a JSON document, failing as `get` does; a body that is not JSON is "failed" too.

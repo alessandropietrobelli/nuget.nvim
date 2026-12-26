@@ -48,7 +48,8 @@ M.default_config = {
     debounce = 350,
   },
   details = {
-    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl)
+    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl),
+    -- and the tags to compare two versions from the package's GitHub repository (needs git)
     fetch = true,
   },
   window = {

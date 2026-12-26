@@ -70,6 +70,10 @@ seconds:
 `dotnet list package --outdated` keeps running in the background and has the last word: it is the
 only way to see newer versions on private feeds. The header says when it is still at it.
 
+For the selected package, when it has an update, the details also read its release notes from
+nuget.org and, with `git ls-remote`, the tags of its GitHub repository. `details.fetch = false`
+turns both off.
+
 ## Requirements
 
 - Neovim 0.10+
@@ -79,7 +83,7 @@ only way to see newer versions on private feeds. The header says when it is stil
 - `git`, to compare two versions on GitHub — optional
 - A Nerd Font for the default icons, or set your own (see `icons` below)
 
-`:checkhealth nuget` checks all of the above.
+`:checkhealth nuget` checks all of the above but the font.
 
 ## Installation
 
@@ -130,7 +134,7 @@ when there are several). Without one, the projects below the current directory a
 | `p` | Include / exclude prerelease versions |
 | `r` | Refresh |
 | `o` / `O` / `a` | Open on nuget.org / the project site / the advisory |
-| `c` | What changed: open the release notes of the newer version, or its comparison with the installed one on GitHub |
+| `c` | What changed in an installed package's update: open the release notes, or the comparison on GitHub with the installed version (the lowest, when projects differ) |
 | `J` / `K` | Scroll the details |
 | `?` | All keys |
 | `q` / `<Esc>` | Close |
@@ -257,7 +261,8 @@ require("nuget").setup({
     debounce = 350,
   },
   details = {
-    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl)
+    -- Fetch description, license, dependencies and release notes from nuget.org (needs curl),
+    -- and the tags to compare two versions from the package's GitHub repository (needs git)
     fetch = true,
   },
   window = {
@@ -318,9 +323,12 @@ files follow your colour scheme:
   on a large solution takes a couple of minutes.
 - **Versions in project files come from nuget.org.** Packages only on private feeds show nothing
   there; `:Nuget update` and `:Nuget version` still work, from the feeds.
-- **Comparing versions** needs the package to name a GitHub repository, and tags there called after
-  the version (`1.2.3`, `v1.2.3`, `release-1.2.3`) or the package and the version
-  (`Azure.Core_1.2.3`). Otherwise only the release notes are linked.
+- **Release notes** are for packages on nuget.org: the link the package gives, or its GitHub
+  releases page, or its notes on nuget.org. A package with none of these shows nothing.
+- **Comparing versions** needs `git`, a GitHub repository (the package's repository or project
+  site), and tags there called after the version (`1.2.3`, `v1.2.3`, `release-1.2.3`) or the
+  package and the version (`Azure.Core_1.2.3`). In a repository that numbers its releases apart
+  from its packages, a tag may be another release's.
 - **`packages.config` projects** are not supported, as `dotnet list package` does not read them.
 - **Where a version is written** is read from the files, not from an MSBuild evaluation:
   conditions on item groups are not decided, and imports other than the `Directory.Build.props`
@@ -348,7 +356,8 @@ Two more plugins for .NET in Neovim, by the same author:
 nuget.nvim is an independent project. It is not affiliated with, endorsed or sponsored by Microsoft
 or the .NET Foundation, and it is not an official NuGet client. NuGet and .NET are trademarks of
 their respective owners, used here only to say what the plugin works with. Package data comes from
-the feeds you configure and from nuget.org's public APIs.
+the feeds you configure and from nuget.org's public APIs; the tags used to compare two versions are
+read from the package's GitHub repository.
 
 ## License
 

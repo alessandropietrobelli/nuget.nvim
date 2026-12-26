@@ -35,7 +35,14 @@ function M.check()
   elseif vim.fn.executable("curl") == 1 then
     health.ok("curl found: package details are fetched from nuget.org")
   else
-    health.warn("curl not found: the details pane will not show descriptions, licenses or dependencies")
+    health.warn("curl not found: the details pane will not show descriptions, licenses, dependencies or release notes")
+  end
+  if config.details.fetch then
+    if vim.fn.executable("git") == 1 then
+      health.ok("git found: versions can be compared on GitHub")
+    else
+      health.info("git not found: the details link the release notes, but no comparison between versions")
+    end
   end
 
   if not config.inline.enabled then

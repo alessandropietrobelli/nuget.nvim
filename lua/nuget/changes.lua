@@ -2,7 +2,8 @@
 -- release notes, and a GitHub comparison between the two tags.
 --
 -- The nuspec is read rather than the catalog entry registry.lua uses, which rarely has the
--- repository. Tags come from `git ls-remote`, which has no rate limit, unlike GitHub's API.
+-- repository. Tags come from `git ls-remote`, which does not count against the rate limit of
+-- GitHub's API.
 local fast = require("nuget.fast")
 local registry = require("nuget.registry")
 local semver = require("nuget.semver")
@@ -20,6 +21,10 @@ local waiting = {}
 ---@type table<string, string[]> tags by repository URL
 local tags_cache = {}
 
+-- Repositories whose bare tags are numbered apart from their packages: the tag 3.7.404.0 of the
+-- AWS SDK is two years older than AWSSDK.S3 3.7.404
+local OWN_NUMBERING = { ["https://github.com/aws/aws-sdk-net"] = true }
+
 local ENTITIES = { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" }
 
 ---@param s string
@@ -29,8 +34,8 @@ local function unescape(s)
   return vim.trim((s:gsub("&(%a+);", ENTITIES)))
 end
 
---- The https URL of a GitHub repository, from any of the forms packages write; nil for a URL
---- that is not on github.com.
+--- The https URL of a GitHub repository, from a URL with a scheme or `git@github.com:owner/repo`;
+--- nil for anything else.
 ---@param url string?
 ---@return string?
 function M.github_repo(url)
@@ -65,8 +70,12 @@ function M.parse_nuspec(text)
   }
 end
 
---- The link the release notes consist of ("See https://… for details"). Longer notes are prose,
---- and a link in them may be about anything.
+-- Pages about one change, which a one-line note mentions rather than points to
+local ONE_CHANGE = { "issues", "pull", "commit", "discussions" }
+
+--- The link in release notes that are a single line with exactly one URL ("See https://… for
+--- details"), unless it is to an issue, a pull request or the like. Notes with several lines or
+--- links are prose, and a link in them may be about anything.
 ---@param notes string?
 ---@return string?
 local function only_link(notes)
@@ -80,21 +89,33 @@ local function only_link(notes)
     end
     found = url:gsub("[%.,;:!%)%]]+$", "")
   end
+  for _, page in ipairs(ONE_CHANGE) do
+    if found and found:find("github%.com/[^/]+/[^/]+/" .. page .. "/") then
+      return nil
+    end
+  end
   return found
 end
 
 --- The tag of a version: "1.2.3" or "v1.2.3", after "release" or, in repositories with several
---- packages, the package id. The one with the id wins, since the others may be another package's.
+--- packages, the package id. The one with the id wins, since the others may be another package's,
+--- then the bare version. Compared as versions: "1.2" is the tag of 1.2.0. A fourth number the
+--- version does not have is a numbering of the repository's own, not the package's.
 ---@param tags string[]
 ---@param id string
 ---@param version string
+---@param with_id boolean? only accept a tag with the package id
 ---@return string?
-function M.find_tag(tags, id, version)
+function M.find_tag(tags, id, version, with_id)
+  local four = version:match("^%d+%.%d+%.%d+%.%d+") ~= nil
   local best, best_rank
   for _, tag in ipairs(tags) do
     local prefix, number = tag:match("^(.-)[vV]?(%d+%.%d.*)$")
     local name = prefix and prefix:lower():gsub("[%-_/@%.]+$", "")
     local rank = name == id:lower() and 1 or name == "" and 2 or name == "release" and 3 or nil
+    if rank and rank > 1 and (with_id or (not four and number:match("^%d+%.%d+%.%d+%.%d+"))) then
+      rank = nil
+    end
     if rank and (not best_rank or rank < best_rank) and semver.compare(number, version) == 0 then
       best, best_rank = tag, rank
     end
@@ -182,6 +203,9 @@ function M.fetch(id, from, to, cb)
   fast.get(("%s%s/%s/%s.nuspec"):format(fast.flat_container, name, version, name), function(text, err)
     if not text then
       return done(err == "missing" and {} or nil, err ~= "missing")
+    elseif not text:find("<package[%s>]") then
+      -- A proxy or a login page answering for nuget.org
+      return done(nil, true)
     end
     local nuspec = M.parse_nuspec(text)
     local repo = nuspec.repository
@@ -195,8 +219,9 @@ function M.fetch(id, from, to, cb)
       return done(changes)
     end
     fetch_tags(repo, function(tags)
-      local old = tags and M.find_tag(tags, id, from)
-      local new = tags and M.find_tag(tags, id, to)
+      local with_id = OWN_NUMBERING[repo:lower()]
+      local old = tags and M.find_tag(tags, id, from, with_id)
+      local new = tags and M.find_tag(tags, id, to, with_id)
       if old and new then
         changes.compare_url = ("%s/compare/%s...%s"):format(repo, encode(old), encode(new))
       end
