@@ -295,6 +295,17 @@ describe("details view", function()
       { view.detail_version({ kind = "package", package = s.model.packages["microsoft.azure.storage.blob"] }) }
     )
   end)
+
+  it("explains why a feed with only prereleases has no latest stable version", function()
+    local s = state("installed")
+    local pkg = s.model.packages["microsoft.azure.storage.blob"]
+    local item = { kind = "package", package = pkg }
+    model.hint_latest(s.model, pkg.id, nil, { "12.0.0-preview.1" })
+
+    local details = table.concat(texts(view.details(item, s, 80)), "\n")
+    assert.matches("Only prerelease versions are available", details)
+    assert.same({ pkg.id, "11.2.3" }, { view.detail_version(item) })
+  end)
 end)
 
 describe("formatting", function()
