@@ -20,7 +20,6 @@ local M = {}
 ---@field transitive table<string, string> transitive only: project path -> resolved version
 ---@field latest string? from the outdated report
 ---@field latest_hint boolean? the latest version came from a quick check
----@field latest_unavailable boolean? dotnet reported a package but no valid latest version
 ---@field available string[]? every version a feed lists: its flat container (unlisted ones
 --- included) from the quick checks, or `dotnet package search` when `U` needed them
 ---@field vulnerabilities NugetVulnerability[]
@@ -32,6 +31,7 @@ local M = {}
 ---@field packages table<string, NugetPackage> by lower-case id
 ---@field projects string[] every project of the target, sorted by name
 ---@field loaded table<NugetListKind, boolean>
+---@field outdated_has_problems boolean? the outdated report could not reach every feed
 ---@field unchecked integer packages whose feed gave the quick checks no answer about newer versions
 
 local SEVERITY_RANK = { low = 1, moderate = 2, high = 3, critical = 4 }
@@ -71,9 +71,12 @@ end
 --- Fold one report into the model.
 ---@param model NugetModel
 ---@param kind NugetListKind
----@param report {projects: table[]}
+---@param report {projects: table[], problems: string[]?}
 function M.apply(model, kind, report)
   model.loaded[kind] = true
+  if kind == "outdated" then
+    model.outdated_has_problems = #(report.problems or {}) > 0
+  end
 
   -- Reports arrive in any order; a refresh starts from a new model instead of resetting here
   if kind == "plain" or kind == "transitive" then
@@ -110,15 +113,9 @@ function M.apply(model, kind, report)
       pkg.transitive[path] = nil
     end
 
-    if kind == "outdated" and entry.latestVersion and not transitive then
-      if semver.parse(entry.latestVersion) then
-        pkg.latest_unavailable = nil
-        if pkg.latest_hint or not pkg.latest or semver.compare(entry.latestVersion, pkg.latest) > 0 then
-          pkg.latest, pkg.latest_hint = entry.latestVersion, nil
-        end
-      elseif not pkg.latest or pkg.latest_hint then
-        -- A message such as "Not found at the sources" does not supersede a version.
-        pkg.latest_unavailable = true
+    if kind == "outdated" and not transitive and semver.parse(entry.latestVersion) then
+      if pkg.latest_hint or not pkg.latest or semver.compare(entry.latestVersion, pkg.latest) > 0 then
+        pkg.latest, pkg.latest_hint = entry.latestVersion, nil
       end
     elseif kind == "vulnerable" and entry.vulnerabilities then
       pkg.vulnerable_in[path] = true
@@ -138,11 +135,10 @@ function M.apply(model, kind, report)
     end
   end)
 
-  -- A complete report supersedes quick checks for packages it omits. Keep hints for
-  -- packages it explicitly lists without a version and when a feed could not be reached.
-  if kind == "outdated" and #(report.problems or {}) == 0 then
+  -- A complete report supersedes quick checks, which can include unlisted versions.
+  if kind == "outdated" and not model.outdated_has_problems then
     for _, pkg in pairs(model.packages) do
-      if pkg.latest_hint and not pkg.latest_unavailable then
+      if pkg.latest_hint then
         pkg.latest, pkg.latest_hint = nil, nil
       end
     end
@@ -177,7 +173,10 @@ function M.hint_latest(model, id, latest, versions)
     return
   end
   pkg.available = versions or pkg.available
-  if not latest or (model.loaded.outdated and not pkg.latest_unavailable) then
+  if not latest or (model.loaded.outdated and not model.outdated_has_problems) then
+    return
+  end
+  if pkg.latest and not pkg.latest_hint then
     return
   end
   pkg.latest, pkg.latest_hint = latest, true

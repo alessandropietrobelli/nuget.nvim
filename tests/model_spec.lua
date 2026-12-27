@@ -67,27 +67,65 @@ describe("model", function()
     assert.equals("4.4.0", m.packages.serilog.latest)
   end)
 
-  it("keeps a valid quick result when the outdated report could not supply a version", function()
+  it("keeps quick results when the outdated report has problems", function()
     local report = fixture("list_outdated.json")
+    report.problems = { "A feed could not be reached" }
     for _, project in ipairs(report.projects) do
       local packages = project.frameworks[1].topLevelPackages
       packages[1].latestVersion = "Not found at the sources"
-      table.remove(packages, 2)
     end
     for _, hint_first in ipairs({ true, false }) do
       local m = model.new()
       model.apply(m, "plain", fixture("list_plain.json"))
       if hint_first then
         model.hint_latest(m, "Newtonsoft.Json", "13.0.4")
-        model.hint_latest(m, "Serilog", "4.4.0")
+        model.hint_latest(m, "Serilog", "9.0.0")
       end
       model.apply(m, "outdated", report)
       if not hint_first then
         model.hint_latest(m, "Newtonsoft.Json", "13.0.4")
-        model.hint_latest(m, "Serilog", "4.4.0")
+        model.hint_latest(m, "Serilog", "9.0.0")
       end
       assert.equals("13.0.4", m.packages["newtonsoft.json"].latest)
-      assert.is_nil(m.packages.serilog.latest)
+      assert.equals("4.4.0", m.packages.serilog.latest)
+      assert.is_nil(m.packages.serilog.latest_hint)
+    end
+  end)
+
+  it("drops an unlisted quick result after a complete outdated report", function()
+    local report = {
+      projects = {
+        {
+          path = "Test.csproj",
+          frameworks = {
+            {
+              framework = "net8.0",
+              topLevelPackages = {
+                { id = "SQLitePCL.raw", requestedVersion = "0.9.2", resolvedVersion = "0.9.2" },
+              },
+            },
+          },
+        },
+      },
+    }
+    local entry = report.projects[1].frameworks[1].topLevelPackages[1]
+    local available = { "0.9.2", "0.9.3" }
+    for _, hint_first in ipairs({ true, false }) do
+      local m = model.new()
+      model.apply(m, "plain", report)
+      if hint_first then
+        model.hint_latest(m, entry.id, "0.9.3", available)
+      end
+      entry.latestVersion = "Not found at the sources"
+      model.apply(m, "outdated", report)
+      if not hint_first then
+        model.hint_latest(m, entry.id, "0.9.3", available)
+      end
+      local p = m.packages["sqlitepcl.raw"]
+      assert.is_nil(p.latest)
+      assert.is_nil(p.latest_hint)
+      assert.same(available, p.available)
+      assert.is_false(model.has_update(p))
     end
   end)
 
