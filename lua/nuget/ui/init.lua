@@ -780,7 +780,7 @@ local function busy_guard()
   return false
 end
 
---- Edit a shared file in place (what `dotnet add` / `remove` refuse to do).
+--- Edit a file in place (what `dotnet add` / `remove` refuse to do).
 ---@param step NugetStep
 ---@param cb fun(ok: boolean, message: string)
 local function edit_file(step, cb)
@@ -791,6 +791,8 @@ local function edit_file(step, cb)
   local new, err
   if step.kind == "edit" then
     new, err = xml.set_version(text, step.tag, step.id, step.attr, step.version)
+  elseif step.kind == "reference" then
+    new, err = xml.add_reference(text, step.id)
   else
     new, err = xml.remove(text, step.tag, step.id)
   end
@@ -835,6 +837,14 @@ local function step_ops(steps)
   return ops
 end
 
+---@param paths string[]
+---@return string
+local function project_names(paths)
+  local names = vim.tbl_map(solution.project_name, paths)
+  return #names > 6 and (table.concat(vim.list_slice(names, 1, 6), ", ") .. (", and %d more"):format(#names - 6))
+    or table.concat(names, ", ")
+end
+
 --- Run the steps, asking first when they change projects that were not picked: a version in
 --- Directory.Build.props or Directory.Packages.props applies to every project using it.
 ---@param steps NugetStep[]
@@ -848,9 +858,7 @@ local function run_steps(steps, picked, summary)
   if #also == 0 then
     return run_ops(step_ops(steps), summary)
   end
-  local names = vim.tbl_map(solution.project_name, also)
-  local shown = #names > 6 and (table.concat(vim.list_slice(names, 1, 6), ", ") .. (", and %d more"):format(#names - 6))
-    or table.concat(names, ", ")
+  local shown = project_names(also)
   local yes = "Change all of them"
   choose({ yes, "Cancel" }, {
     prompt = ("The version is shared: this also changes %s"):format(shown),
@@ -957,17 +965,39 @@ local function install(id, version)
     preselect[S.hint_project] = true
   end
   pick_projects(("Install %s %s"):format(id, version), preselect, current, function(projects)
-    local ops = {}
-    for _, project in ipairs(projects) do
-      table.insert(ops, {
-        label = ("Installing %s %s in %s"):format(id, version, solution.project_name(project)),
-        run = function(cb)
-          cli.add(project, id, version, cb)
-        end,
-      })
+    local function run(steps, installed, note)
+      S.restore_id = id
+      local where = ("%d project%s"):format(#projects, #projects == 1 and "" or "s")
+      run_ops(step_ops(steps), ("Installed %s %s in %s%s"):format(id, installed, where, note or ""))
     end
-    S.restore_id = id
-    run_ops(ops, ("Installed %s %s in %d project%s"):format(id, version, #projects, #projects == 1 and "" or "s"))
+    local steps = plan.install(id, pkg, version, projects)
+    local also = plan.also_affected(steps, projects)
+    if #also == 0 then
+      return run(steps, version)
+    end
+    -- The version is central: installing another one changes it for the projects not picked
+    local central, file = {}, nil
+    for _, path in ipairs(projects) do
+      local at = solution.central_version(path, id)
+      if at then
+        file = file or at.file
+        if not vim.tbl_contains(central, at.version) then
+          table.insert(central, at.version)
+        end
+      end
+    end
+    local present, others = table.concat(central, "/"), project_names(also)
+    local keep = ("Install %s, the version already there"):format(present)
+    local change = ("Change it to %s, for %s too"):format(version, others)
+    choose({ keep, change, "Cancel" }, {
+      prompt = ("%s is at %s in %s"):format(id, present, vim.fn.fnamemodify(file or "", ":t")),
+    }, function(choice)
+      if choice == keep then
+        run(plan.install(id, pkg, version, projects, true), present)
+      elseif choice == change then
+        run(steps, version, ", and changed " .. others)
+      end
+    end)
   end)
 end
 

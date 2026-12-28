@@ -10,7 +10,13 @@ local function fake_dotnet(dir)
     '  *--outdated*) cat "' .. fixtures .. '/list_outdated.json" ;;',
     '  *--vulnerable*) cat "' .. fixtures .. '/list_vulnerable.json" ;;',
     '  *--deprecated*) cat "' .. fixtures .. '/list_deprecated.json" ;;',
-    '  "list "*) cat "' .. fixtures .. '/list_plain.json" ;;',
+    '  "list "*) [ -f "'
+      .. dir
+      .. '/list.json" ] && cat "'
+      .. dir
+      .. '/list.json" && exit 0; cat "'
+      .. fixtures
+      .. '/list_plain.json" ;;',
     '  "package search"*)',
     '    [ -f "' .. dir .. '/search_slow" ] && sleep 2',
     '    [ -f "' .. dir .. '/search_fails" ] && exit 1',
@@ -406,6 +412,69 @@ describe("window", function()
     restore()
     assert.equals(0, #asked)
     assert.equals("", vim.v.errmsg)
+  end)
+
+  it("asks before an install changes the central version of other projects", function()
+    local function write(name, text)
+      vim.fn.mkdir(vim.fs.dirname(dir .. "/" .. name), "p")
+      vim.fn.writefile({ text }, dir .. "/" .. name)
+    end
+    write(
+      "Directory.Packages.props",
+      "<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>"
+        .. '<ItemGroup><PackageVersion Include="Serilog" Version="2.10.0" /></ItemGroup></Project>'
+    )
+    write("A/A.csproj", '<Project><ItemGroup><PackageReference Include="Serilog" /></ItemGroup></Project>')
+    write("B/B.csproj", "<Project />")
+    local a = { id = "Serilog", requestedVersion = "2.10.0", resolvedVersion = "2.10.0" }
+    write(
+      "list.json",
+      vim.json.encode({
+        projects = {
+          { path = dir .. "/A/A.csproj", frameworks = { { framework = "net8.0", topLevelPackages = { a } } } },
+          { path = dir .. "/B/B.csproj", frameworks = { { framework = "net8.0", topLevelPackages = {} } } },
+        },
+      })
+    )
+    local checklist = require("nuget.ui.checklist")
+    local open = checklist.open
+    ---@diagnostic disable-next-line: duplicate-set-field
+    checklist.open = function(_, items, cb)
+      cb({ items[2].value })
+    end
+    require("nuget").open({ query = "serilog" })
+    local s = wait_loaded()
+    assert.is_true(vim.wait(5000, function()
+      return s.rows[1].item ~= nil
+    end, 10))
+    s.rows[1].item.result = { id = "Serilog", version = "4.4.0" }
+    local function install(pick)
+      local asked, messages, restore = answering(pick)
+      ui.actions.primary()
+      vim.wait(pick and 5000 or 100, function()
+        return #messages > 0
+      end, 10)
+      restore()
+      return asked[1], messages[1] and messages[1].msg
+    end
+    local asked, message = install(nil)
+    assert.equals("Serilog is at 2.10.0 in Directory.Packages.props", asked.prompt)
+    assert.same({ "Install 2.10.0, the version already there", "Change it to 4.4.0, for A too", "Cancel" }, asked.items)
+    assert.is_nil(message)
+    assert.equals(0, vim.fn.filereadable(dir .. "/calls.log"))
+
+    asked, message = install(1)
+    assert.is_not_nil(asked)
+    assert.equals("Installed Serilog 2.10.0 in 1 project", message)
+    wait_loaded()
+    s.rows[1].item.result = { id = "Serilog", version = "4.4.0" }
+    asked, message = install(2)
+    checklist.open = open
+    assert.is_not_nil(asked)
+    assert.equals("Installed Serilog 4.4.0 in 1 project, and changed A", message)
+    local log = calls(2)
+    assert.matches("B%.csproj package Serilog$", log[1])
+    assert.matches("B%.csproj package Serilog %-%-version 4%.4%.0$", log[2])
   end)
 
   it("takes an unlisted version out of the ones U goes to", function()
