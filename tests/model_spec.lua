@@ -129,6 +129,121 @@ describe("model", function()
     end
   end)
 
+  describe("with a version per target framework", function()
+    local function entry(id, requested, resolved, extra)
+      return vim.tbl_extend("force", {
+        id = id,
+        requestedVersion = requested,
+        resolvedVersion = resolved or requested,
+      }, extra or {})
+    end
+    local function report(net8, net6, transitive)
+      return {
+        projects = {
+          {
+            path = "/M.csproj",
+            frameworks = {
+              { framework = "net8.0", topLevelPackages = net8 },
+              { framework = "net6.0", topLevelPackages = net6, transitivePackages = transitive },
+            },
+          },
+        },
+      }
+    end
+
+    it("keeps each version, and judges an update from the lowest", function()
+      local m = model.new()
+      model.apply(
+        m,
+        "transitive",
+        report(
+          { entry("A", "13.0.4"), entry("Same", "1.0.0"), entry("Mixed", "2.0.0") },
+          { entry("A", "12.0.1"), entry("Same", "1.0.0") },
+          { { id = "Mixed", resolvedVersion = "1.0.0" } }
+        )
+      )
+      local a = m.packages.a
+      assert.same({ "13.0.4", "12.0.1" }, model.versions(a))
+      assert.is_true(model.is_inconsistent(a))
+      assert.equals("12.0.1 net6.0, 13.0.4 net8.0", model.describe(a.projects["/M.csproj"]))
+      a.latest = "13.0.4"
+      assert.is_true(model.has_update(a))
+      assert.equals("major", model.bump(a))
+      -- 12.0.3 would take net8.0 back from 13.0.4
+      a.available = { "12.0.1", "12.0.3", "13.0.4" }
+      assert.is_nil(model.safe_update(a))
+      local resolved = vim.tbl_map(function(r)
+        return r.version
+      end, model.resolutions(a))
+      assert.same({ "12.0.1", "13.0.4" }, resolved)
+      -- One version in both is not split
+      assert.is_nil(m.packages.same.projects["/M.csproj"].split)
+      assert.same({ "net8.0", "net6.0" }, m.packages.same.projects["/M.csproj"].frameworks)
+      -- Direct for one framework, transitive for the other: both are checked
+      assert.equals(2, #model.resolutions(m.packages.mixed))
+    end)
+
+    it("knows which version is vulnerable", function()
+      local m = model.new()
+      model.apply(m, "transitive", report({ entry("A", "13.0.4") }, { entry("A", "12.0.1") }))
+      model.add_vulnerabilities(m, "A", "/M.csproj", { { severity = "High", url = "u" } }, "12.0.1")
+      assert.same({ ["12.0.1"] = true }, m.packages.a.vulnerable_versions)
+      local lines = vim.tbl_map(
+        function(l)
+          return l.text
+        end,
+        require("nuget.ui.view").details(
+          { kind = "package", package = m.packages.a },
+          { model = m, icons = require("nuget").default_config.icons },
+          30
+        )
+      )
+      local text = table.concat(lines, "\n")
+      local icon = require("nuget").default_config.icons.vulnerable
+      assert.matches("  M  12.0.1  net6.0 " .. icon, text, 1, true)
+      assert.matches("\n     13.0.4  net8.0\n", text, 1, true)
+    end)
+
+    it("leaves versions that are there on purpose out of an update of everything", function()
+      local m = model.new()
+      model.apply(m, "transitive", {
+        projects = vim.tbl_map(function(p)
+          return { path = p[1], frameworks = { { framework = "net8.0", topLevelPackages = { p[2] } } } }
+        end, {
+          { "/Pin.csproj", entry("A", "[12.0.1]", "12.0.1") },
+          { "/Range.csproj", entry("A", "[12.0.1, 13.0.0)", "12.0.1") },
+          { "/Float.csproj", entry("A", "12.*", "12.0.3") },
+          { "/Plain.csproj", entry("A", "12.0.1") },
+        }),
+      })
+      local a = m.packages.a
+      a.latest = "13.0.4"
+      local groups, missing, held = model.update_plan(a, "major")
+      assert.same({ "/Plain.csproj" }, groups[1].projects)
+      assert.is_nil(missing)
+      assert.same({ "/Float.csproj", "/Pin.csproj", "/Range.csproj" }, held)
+
+      a.projects["/Plain.csproj"] = nil
+      groups, missing = model.update_plan(a, "major")
+      assert.same({}, groups)
+      assert.equals("held", missing)
+    end)
+
+    it("holds a shared version for all its projects when one of them is held", function()
+      local m = model.new()
+      model.apply(m, "transitive", report({ entry("A", "13.0.3") }, { entry("A", "12.0.1") }))
+      local a = m.packages.a
+      a.latest = "13.0.4"
+      local origin = { kind = "central", file = "/D.props" }
+      a.projects["/M.csproj"].origin = origin
+      a.projects["/B.csproj"] = { requested = "13.0.3", resolved = "13.0.3", frameworks = {}, origin = origin }
+      a.projects["/C.csproj"] = { requested = "13.0.3", resolved = "13.0.3", frameworks = {} }
+      local groups, _, held = model.update_plan(a, "major")
+      assert.same({ "/C.csproj" }, groups[1].projects)
+      assert.same({ "/B.csproj", "/M.csproj" }, held)
+    end)
+  end)
+
   it("finds the projects to update", function()
     local m = solution_model()
     local paths = model.projects_below(m.packages["newtonsoft.json"], "13.0.1")

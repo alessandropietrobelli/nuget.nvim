@@ -304,8 +304,11 @@ function M.list(s, width)
       for _, v in ipairs(versions) do
         local names = {}
         for path, ref in pairs(pkg.projects) do
-          if semver.effective(ref.requested, ref.resolved) == v then
-            table.insert(names, solution.project_name(path))
+          for _, part in ipairs(model.parts(ref)) do
+            if model.version_of(part) == v then
+              local frameworks = ref.split and (" " .. table.concat(part.frameworks, " ")) or ""
+              table.insert(names, solution.project_name(path) .. frameworks)
+            end
           end
         end
         table.sort(names)
@@ -320,7 +323,8 @@ function M.list(s, width)
       if s.tab == "updates" then
         local n = #model.projects_below(pkg, pkg.latest)
         table.insert(chunks, { ("  %d project%s"):format(n, n == 1 and "" or "s"), "NugetMuted" })
-        -- A package `U` skips under the current limit is dimmed; the badges after it are not
+        -- A package `U` skips, under the current limit or because its version is there on purpose,
+        -- is dimmed; the badges after it are not
         local groups, missing = model.update_plan(pkg, s.max_bump or "major", s.prerelease)
         if #groups == 0 and missing ~= "versions" then
           for _, chunk in ipairs(chunks) do
@@ -432,31 +436,39 @@ function M.details(item, s, width)
     end
     for _, path in ipairs(model.project_paths(pkg)) do
       local ref = pkg.projects[path]
-      local version = semver.effective(ref.requested, ref.resolved) or "?"
-      local chunks = {
-        { "  " .. fit(solution.project_name(path), namew) .. "  ", "NugetLabel" },
-        { version, "NugetVersion" },
-      }
-      if ref.requested and ref.requested ~= version then
-        table.insert(chunks, { "  (" .. ref.requested .. ")", "NugetMuted" })
+      -- A row per version, when the frameworks of the project differ
+      for i, part in ipairs(model.parts(ref)) do
+        local version = model.version_of(part) or "?"
+        local chunks = {
+          { "  " .. fit(i == 1 and solution.project_name(path) or "", namew) .. "  ", "NugetLabel" },
+          { version, "NugetVersion" },
+        }
+        if part.requested and part.requested ~= version then
+          table.insert(chunks, { "  (" .. part.requested .. ")", "NugetMuted" })
+        end
+        local vulnerable = pkg.vulnerable_in[path]
+        if ref.split then
+          vulnerable = pkg.vulnerable_versions[part.resolved or version]
+        end
+        if vulnerable then
+          table.insert(chunks, { " " .. s.icons.vulnerable, M.severity_hl(select(2, model.severity(pkg))) })
+        end
+        local origin = ref.origin
+        if origin and origin.kind == "override" then
+          table.insert(chunks, { "  VersionOverride", "NugetInconsistent" })
+        end
+        -- The frameworks are the least important part, unless they tell the rows apart: only when
+        -- the row stays on one line
+        local used = 0
+        for _, c in ipairs(chunks) do
+          used = used + vim.fn.strdisplaywidth(c[1])
+        end
+        local frameworks = "  " .. table.concat(part.frameworks, ", ")
+        if ref.split or used + vim.fn.strdisplaywidth(frameworks) <= width then
+          table.insert(chunks, 3, { frameworks, "NugetMuted" })
+        end
+        b:add(chunks)
       end
-      if pkg.vulnerable_in[path] then
-        table.insert(chunks, { " " .. s.icons.vulnerable, M.severity_hl(select(2, model.severity(pkg))) })
-      end
-      local origin = ref.origin
-      if origin and origin.kind == "override" then
-        table.insert(chunks, { "  VersionOverride", "NugetInconsistent" })
-      end
-      -- The frameworks are the least important part: only when the row stays on one line
-      local used = 0
-      for _, c in ipairs(chunks) do
-        used = used + vim.fn.strdisplaywidth(c[1])
-      end
-      local frameworks = "  " .. table.concat(ref.frameworks, ", ")
-      if used + vim.fn.strdisplaywidth(frameworks) <= width then
-        table.insert(chunks, 3, { frameworks, "NugetMuted" })
-      end
-      b:add(chunks)
     end
     -- Shared files, each once: changing the version there changes it for every project above
     local files = {}

@@ -201,7 +201,8 @@ function M.version_of(item, name)
   return item.attrs[name] or item.children[name]
 end
 
---- Replace the version an item sets. Fails rather than overwrite an MSBuild property reference.
+--- Replace the version of a package: in every item that sets one, since several mean a condition
+--- each (a version per target framework). Fails rather than overwrite an MSBuild property reference.
 ---@param text string
 ---@param tag string
 ---@param id string
@@ -209,20 +210,22 @@ end
 ---@param version string
 ---@return string? text, string? error
 function M.set_version(text, tag, id, name, version)
-  local found
+  local found = {}
   for _, item in ipairs(M.find(text, tag, id)) do
-    if M.version_of(item, name) then
-      found = found or item
+    local v = M.version_of(item, name)
+    if v and v.value:find("$(", 1, true) then
+      return nil, ("the version of %s is the MSBuild property %s: edit that property by hand"):format(id, v.value)
     end
+    table.insert(found, v)
   end
-  if not found then
+  if #found == 0 then
     return nil, ("no %s for %s with a %s"):format(tag, id, name)
   end
-  local v = M.version_of(found, name)
-  if v.value:find("$(", 1, true) then
-    return nil, ("the version of %s is the MSBuild property %s: edit that property by hand"):format(id, v.value)
+  -- From the last one, so the positions of the others stay right
+  for i = #found, 1, -1 do
+    text = text:sub(1, found[i].start - 1) .. version .. text:sub(found[i].stop + 1)
   end
-  return text:sub(1, v.start - 1) .. version .. text:sub(v.stop + 1)
+  return text
 end
 
 --- Add `<PackageReference Include="id" />` to a project: with its other references, when they are in

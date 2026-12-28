@@ -44,6 +44,15 @@ keys may land in a minor release; they will always be listed here.
   condition, so changing a shared version asks first there too. A version kept in
   a file that `Directory.Packages.props` imports can be changed
   ([#12](https://github.com/alessandropietrobelli/nuget.nvim/issues/12)).
+- A project with a different version of a package per target framework shows all
+  of them, not only the last: each is checked for updates and vulnerabilities, the
+  details say which framework uses which, and changing the version says that it
+  changes every framework
+  ([#13](https://github.com/alessandropietrobelli/nuget.nvim/issues/13)).
+- `U` leaves out the versions that are there on purpose, and names them: a pin
+  (`[12.0.1]`), a range, a floating version, or one per target framework. `u` asks
+  before replacing one
+  ([#14](https://github.com/alessandropietrobelli/nuget.nvim/issues/14)).
 
 ## [0.4.0] - 2026-12-26
 
