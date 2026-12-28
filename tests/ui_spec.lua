@@ -88,6 +88,29 @@ describe("window", function()
     end
   end)
 
+  it("stays inside a small editor", function()
+    for _, size in ipairs({ { 80, 24 }, { 60, 18 }, { 40, 12 } }) do
+      vim.o.columns, vim.o.lines = size[1], size[2]
+      require("nuget").open()
+      local s = wait_loaded()
+      local wins = vim.tbl_map(function(name)
+        return s.layout[name].win
+      end, { "header", "input", "list", "details" })
+      ui.actions.help()
+      table.insert(wins, vim.api.nvim_get_current_win())
+      for _, win in ipairs(wins) do
+        -- As asked for, not as Neovim moved it to fit
+        local c = vim.api.nvim_win_get_config(win)
+        local where = ("%dx%d %s"):format(size[1], size[2], vim.inspect(c.title))
+        assert.is_true(c.row >= 0 and c.col >= 0, where)
+        assert.is_true(c.col + c.width + 2 <= vim.o.columns, where)
+        assert.is_true(c.row + c.height + 2 <= vim.o.lines - vim.o.cmdheight, where)
+      end
+      vim.api.nvim_win_close(0, true)
+      ui.close()
+    end
+  end)
+
   it("fills the tabs from the reports", function()
     require("nuget").open()
     local s = wait_loaded()

@@ -15,6 +15,54 @@ local function without_comments(text)
   end))
 end
 
+--- The `>` that closes a start tag: one inside a quoted value does not count.
+---@param text string
+---@param from integer position just after the tag name
+---@return integer?
+local function tag_end(text, from)
+  local pos = from
+  while true do
+    local at = text:find("[>\"']", pos)
+    if not at then
+      return nil
+    end
+    local char = text:sub(at, at)
+    if char == ">" then
+      return at
+    end
+    local close = text:find(char, at + 1, true)
+    if not close then
+      return nil
+    end
+    pos = close + 1
+  end
+end
+
+--- The child elements of an item that hold only text, by lower-case name.
+---@param text string
+---@param from integer first position of the item's body
+---@param to integer last one
+---@return table<string, {value: string, start: integer, stop: integer}>
+local function text_children(text, from, to)
+  local children = {}
+  local pos = from
+  while true do
+    local s, e, name = text:find("<(%w+)", pos)
+    if not s or s > to then
+      return children
+    end
+    local gt = tag_end(text, e + 1)
+    if not gt or gt > to then
+      return children
+    end
+    pos = gt + 1
+    local value, stop = text:match("^([^<]*)()</" .. name .. "%s*>", pos)
+    if value and text:sub(gt - 1, gt - 1) ~= "/" then
+      children[name:lower()] = { value = vim.trim(value), start = pos, stop = stop - 1 }
+    end
+  end
+end
+
 --- Attributes of a start tag body, by lower-case name: { name = {value, start, stop} } where
 --- start/stop are the positions of the value inside the whole text.
 ---@param text string
@@ -71,11 +119,11 @@ function M.items(text, tags)
   for _, tag in ipairs(tags) do
     local pos = 1
     while true do
-      local s, e = clean:find("<" .. tag .. "[%s/>]", pos)
+      local s = clean:find("<" .. tag .. "[%s/>]", pos)
       if not s then
         break
       end
-      local gt = clean:find(">", e, true)
+      local gt = tag_end(clean, s + #tag + 1)
       if not gt then
         break
       end
@@ -88,16 +136,7 @@ function M.items(text, tags)
           break
         end
         stop = close_e
-        local body_from = gt + 1
-        for child, value_s, value, value_e in
-          clean:sub(body_from, close_s - 1):gmatch("<([%w]+)[^>]*>()([^<]*)()</%1%s*>")
-        do
-          children[child:lower()] = {
-            value = vim.trim(value),
-            start = body_from + value_s - 1,
-            stop = body_from + value_e - 2,
-          }
-        end
+        children = text_children(clean, gt + 1, close_s - 1)
       end
       table.insert(items, { tag = tag, start = s, stop = stop, attrs = attrs, children = children })
       pos = stop + 1
@@ -177,9 +216,9 @@ function M.remove(text, tag, id)
     line_end = line_end + 1
   end
   local at_line_start = line_start == 1 or text:sub(line_start - 1, line_start - 1) == "\n"
-  local at_line_end = text:sub(line_end + 1, line_end + 1) == "\n"
-  if at_line_start and at_line_end then
-    return text:sub(1, line_start - 1) .. text:sub(line_end + 2)
+  local after_line = text:match("^\r?\n()", line_end + 1)
+  if at_line_start and after_line then
+    return text:sub(1, line_start - 1) .. text:sub(after_line)
   end
   return text:sub(1, s - 1) .. text:sub(e + 1)
 end

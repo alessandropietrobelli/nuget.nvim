@@ -1702,12 +1702,15 @@ function actions.help()
   for _, l in ipairs(lines) do
     width = math.max(width, vim.fn.strdisplaywidth(l))
   end
+  -- In a small editor the rest of the keys is a scroll away
+  width = math.max(math.min(width + 2, vim.o.columns - 2), 1)
+  local height = math.max(math.min(#lines, vim.o.lines - vim.o.cmdheight - 3), 1)
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
-    row = math.floor((vim.o.lines - #lines) / 2),
-    col = math.floor((vim.o.columns - width) / 2),
-    width = width + 2,
-    height = #lines,
+    row = math.max(math.floor((vim.o.lines - vim.o.cmdheight - height - 2) / 2), 0),
+    col = math.max(math.floor((vim.o.columns - width - 2) / 2), 0),
+    width = width,
+    height = height,
     border = S.config.window.border,
     style = "minimal",
     title = " NuGet keys ",

@@ -7,10 +7,19 @@ local M = {}
 ---@field name string
 ---@field projects string[]? project files, for kind = "projects"
 
+--- The solution files of a folder. Read as a list of names, not with a glob: characters such as
+--- `,`, `[` and `{` in the path would mean something else there.
 ---@param dir string
 ---@return string[]
-local function glob(dir, pattern)
-  return vim.fn.globpath(dir, pattern, false, true)
+local function solutions_in(dir)
+  local found = {}
+  for name, kind in vim.fs.dir(dir) do
+    if kind ~= "directory" and name:match("^[^.].*%.slnx?$") then
+      table.insert(found, vim.fs.joinpath(dir, name))
+    end
+  end
+  table.sort(found)
+  return found
 end
 
 --- Solutions in `dir`, or in the closest parent that has one.
@@ -19,9 +28,8 @@ end
 function M.find_solutions(dir)
   local current = vim.fs.normalize(dir)
   while current do
-    local found = vim.list_extend(glob(current, "*.sln"), glob(current, "*.slnx"))
+    local found = solutions_in(current)
     if #found > 0 then
-      table.sort(found)
       return found
     end
     local parent = vim.fs.dirname(current)
