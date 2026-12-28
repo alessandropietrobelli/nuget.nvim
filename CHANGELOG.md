@@ -9,6 +9,15 @@ keys may land in a minor release; they will always be listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Closing the window while packages are being updated, installed or removed no
+  longer stops half way with an error: the operation goes on to its end, says how
+  it went and tells other plugins. A window opened meanwhile shows that it is busy
+  ([#11](https://github.com/alessandropietrobelli/nuget.nvim/issues/11)).
+- Closing the window while the versions of a package are fetched no longer raises
+  an error ([#11](https://github.com/alessandropietrobelli/nuget.nvim/issues/11)).
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

@@ -60,6 +60,11 @@ local SPINNER = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 ---@field problems_seen table<string, true>
 local S
 
+--- What the operation under way is doing, nil without one. Not part of `S`: an operation goes on
+--- to its end when the window closes, and a window opened meanwhile has to know about it.
+---@type string?
+local running
+
 local uv = vim.uv or vim.loop
 
 local function notify(msg, level)
@@ -91,8 +96,21 @@ local function checking_updates()
   return S.loading.fast_latest or (S.loading.outdated and not S.model.loaded.fast_latest)
 end
 
+--- `vim.ui.select` for this window: a choice made after it closed is dropped.
+---@param items any[]
+---@param opts table
+---@param cb fun(choice: any)
+local function choose(items, opts, cb)
+  local state = S
+  vim.ui.select(items, opts, function(choice)
+    if choice ~= nil and S == state then
+      cb(choice)
+    end
+  end)
+end
+
 local function any_activity()
-  return S.busy ~= nil or S.search.loading or next(S.loading) ~= nil
+  return running ~= nil or S.search.loading or next(S.loading) ~= nil
 end
 
 ---------------------------------------------------------------------------
@@ -161,8 +179,8 @@ local function render_header()
   end
 
   local status
-  if S.busy then
-    status = { spinner() .. " " .. S.busy, "NugetBusy" }
+  if running then
+    status = { spinner() .. " " .. running, "NugetBusy" }
   elseif S.loading.plain then
     status = { spinner() .. " loading packages", "NugetBusy" }
   elseif next(S.loading) then
@@ -568,6 +586,12 @@ local function load()
   solution.clear_cache()
   S.generation = (S.generation or 0) + 1
   local generation = S.generation
+  -- An operation is changing the files this would read: it loads the list when it ends
+  if running then
+    S.loading = { plain = true }
+    sync_timer()
+    return render()
+  end
   -- The new model is filled on the side: until its package list is in, the window keeps
   -- showing the previous one instead of going blank for the seconds a reload takes
   local fresh = model.new()
@@ -684,12 +708,15 @@ end
 ---@field label string
 ---@field run fun(cb: fun(ok: boolean, message: string))
 
---- Run write operations one at a time, then reload.
+--- Run write operations one at a time, then reload. They go on when the window closes: stopping
+--- half way would leave some projects changed and others not.
 ---@param ops NugetOp[]
 ---@param summary string
 local function run_ops(ops, summary)
   if #ops == 0 then
     return
+  elseif running then
+    return notify("Wait for the current operation to finish", vim.log.levels.WARN)
   end
   local failures = {}
   local target = S.target.path
@@ -698,8 +725,7 @@ local function run_ops(ops, summary)
     i = i + 1
     local op = ops[i]
     if not op then
-      S.busy = nil
-      sync_timer()
+      running = nil
       -- dotnet rewrote project and props files: buffers showing them should show the new text
       pcall(vim.cmd.checktime)
       -- Tell whoever shows those files (a solution explorer, say) to read them again
@@ -720,8 +746,9 @@ local function run_ops(ops, summary)
       end
       return
     end
-    S.busy = #ops > 1 and ("%s (%d/%d)"):format(op.label, i, #ops) or op.label
+    running = #ops > 1 and ("%s (%d/%d)"):format(op.label, i, #ops) or op.label
     if is_open() then
+      sync_timer()
       render_header()
     end
     op.run(function(ok, message)
@@ -731,12 +758,11 @@ local function run_ops(ops, summary)
       step()
     end)
   end
-  sync_timer()
   step()
 end
 
 local function busy_guard()
-  if S.busy or S.fetching then
+  if running or S.fetching then
     notify("Wait for the current operation to finish", vim.log.levels.WARN)
     return true
   end
@@ -820,7 +846,7 @@ local function run_steps(steps, picked, summary)
   local shown = #names > 6 and (table.concat(vim.list_slice(names, 1, 6), ", ") .. (", and %d more"):format(#names - 6))
     or table.concat(names, ", ")
   local yes = "Change all of them"
-  vim.ui.select({ yes, "Cancel" }, {
+  choose({ yes, "Cancel" }, {
     prompt = ("The version is shared: this also changes %s"):format(shown),
   }, function(choice)
     if choice == yes then
@@ -830,11 +856,15 @@ local function run_steps(steps, picked, summary)
 end
 
 local function versions_of(id, cb)
+  local state = S
   notify("Fetching versions of " .. id .. "…")
   cli.versions(
     id,
     { prerelease = S.prerelease, sources = S.config.sources, cwd = vim.fs.dirname(S.target.path) },
     function(versions, problems)
+      if S ~= state then
+        return
+      end
       report_problems(problems)
       if #versions == 0 then
         notify("No versions found for " .. id, vim.log.levels.WARN)
@@ -856,7 +886,7 @@ local function pick_version(id, cb)
     local same_major = base
       and semver.bump(base, latest or "") == "major"
       and semver.highest_within(versions, base, "minor", S.prerelease)
-    vim.ui.select(versions, {
+    choose(versions, {
       prompt = id .. " version",
       format_item = function(v)
         local tags = {}
@@ -883,6 +913,7 @@ local function pick_version(id, cb)
 end
 
 local function pick_projects(title, preselect, current, cb)
+  local state = S
   local items = {}
   for _, path in ipairs(S.model.projects) do
     table.insert(items, {
@@ -897,7 +928,7 @@ local function pick_projects(title, preselect, current, cb)
     return
   end
   checklist.open(title, items, function(values)
-    if values and #values > 0 then
+    if values and #values > 0 and S == state then
       cb(values)
     end
   end, { border = S.config.window.border })
@@ -972,6 +1003,7 @@ end
 
 --- Checklist of the projects referencing `pkg`, with their version and where it is written.
 local function pick_referencing(title, pkg, preselect, cb)
+  local state = S
   local items = {}
   for _, path in ipairs(model.project_paths(pkg)) do
     local ref = pkg.projects[path]
@@ -983,7 +1015,7 @@ local function pick_referencing(title, pkg, preselect, cb)
     })
   end
   checklist.open(title, items, function(projects)
-    if projects and #projects > 0 then
+    if projects and #projects > 0 and S == state then
       cb(projects)
     end
   end, { border = S.config.window.border })
@@ -1030,7 +1062,7 @@ local function consolidate(pkg, version)
   if pkg.latest and not vim.tbl_contains(choices, pkg.latest) then
     table.insert(choices, 1, pkg.latest)
   end
-  vim.ui.select(choices, {
+  choose(choices, {
     prompt = "Consolidate " .. pkg.id .. " on",
     format_item = function(v)
       return v == pkg.latest and (v .. "  (latest)") or v
@@ -1110,7 +1142,7 @@ local function choose_update(pkg, safe)
   if not safe then
     table.insert(entries, { "Choose version…", actions.version })
   end
-  vim.ui.select(entries, {
+  choose(entries, {
     prompt = pkg.id,
     format_item = function(entry)
       return entry[1]
@@ -1177,7 +1209,7 @@ function actions.primary()
   if #pkg.vulnerabilities > 0 then
     table.insert(menu, { "Open advisory", actions.open_advisory })
   end
-  vim.ui.select(menu, {
+  choose(menu, {
     prompt = pkg.id,
     format_item = function(entry)
       return entry[1]
@@ -1239,7 +1271,7 @@ end
 --- version the limit allows from where it is.
 ---@param targets NugetPackage[]
 local function confirm_update_all(targets)
-  local state, m = S, S.model
+  local m = S.model
   local groups = { patch = {}, minor = {}, major = {} }
   local skipped, unchecked, unreadable = {}, {}, {}
   local planned = {}
@@ -1290,8 +1322,8 @@ local function confirm_update_all(targets)
     return
   end
   local label = "Update " .. plural(count, "package")
-  vim.ui.select({ label, "Cancel" }, { prompt = update_all_prompt(groups, left) }, function(choice)
-    if choice ~= label or S ~= state then
+  choose({ label, "Cancel" }, { prompt = update_all_prompt(groups, left) }, function(choice)
+    if choice ~= label then
       return
     end
     if S.model ~= m then
@@ -1621,7 +1653,7 @@ function actions.open_changes()
       notify("Could not read the tags on GitHub to compare the versions (r to try again)")
     end
   else
-    vim.ui.select(choices, {
+    choose(choices, {
       prompt = "What changed in " .. item_id(),
       format_item = function(choice)
         return choice.label

@@ -15,7 +15,9 @@ local function fake_dotnet(dir)
     '    [ -f "' .. dir .. '/search_slow" ] && sleep 2',
     '    [ -f "' .. dir .. '/search_fails" ] && exit 1',
     '    cat "' .. fixtures .. '/search.json" ;;',
-    '  "add "*) echo "$*" >> "' .. dir .. '/calls.log" ;;',
+    '  "add "*)',
+    '    [ -f "' .. dir .. '/add_slow" ] && sleep 0.5',
+    '    echo "$*" >> "' .. dir .. '/calls.log" ;;',
     "  *) exit 1 ;;",
     "esac",
   }, script)
@@ -313,6 +315,70 @@ describe("window", function()
     ui.close()
     require("nuget").open({ tab = "updates" })
     wait_loaded()
+    vim.wait(2500)
+    restore()
+    assert.equals(0, #asked)
+    assert.equals("", vim.v.errmsg)
+  end)
+
+  it("finishes an update when the window closes, and says so", function()
+    vim.fn.writefile({}, dir .. "/add_slow")
+    require("nuget").open({ package = "Serilog" })
+    wait_loaded()
+    local events = 0
+    local au = vim.api.nvim_create_autocmd("User", {
+      pattern = "NugetPackagesChanged",
+      callback = function()
+        events = events + 1
+      end,
+    })
+    local _, messages, restore = answering(1)
+    vim.v.errmsg = ""
+    ui.actions.update()
+    ui.close()
+    vim.wait(5000, function()
+      return events > 0 and #messages > 0
+    end, 20)
+    restore()
+    vim.api.nvim_del_autocmd(au)
+    assert.equals(2, #calls(2), "both projects")
+    assert.equals(1, events)
+    assert.is_true(said(messages, "^Updated Serilog to 4%.4%.0$"))
+    assert.is_nil(ui.state())
+    assert.equals("", vim.v.errmsg)
+  end)
+
+  it("knows of an operation started by a window closed meanwhile", function()
+    vim.fn.writefile({}, dir .. "/add_slow")
+    require("nuget").open({ package = "Serilog" })
+    wait_loaded()
+    local asked, messages, restore = answering(1)
+    ui.actions.update()
+    ui.close()
+    require("nuget").open({ tab = "updates" })
+    local s = ui.state()
+    local header = vim.api.nvim_buf_get_lines(s.layout.header.buf, 0, 1, false)[1]
+    assert.matches("Updating Serilog", header)
+    ui.actions.update_all()
+    ui.actions.update()
+    assert.is_true(said(messages, "Wait for the current operation"))
+    -- Its list is read once the operation has ended
+    wait_loaded()
+    restore()
+    assert.equals(0, #asked)
+    assert.equals(2, #calls(2))
+    assert.is_true(s.model.loaded.plain)
+    assert.is_not_nil(current_id(s))
+  end)
+
+  it("drops the versions fetched for a window that closed", function()
+    require("nuget").open({ package = "Serilog" })
+    wait_loaded()
+    vim.fn.writefile({}, dir .. "/search_slow")
+    local asked, _, restore = answering(1)
+    vim.v.errmsg = ""
+    ui.actions.version()
+    ui.close()
     vim.wait(2500)
     restore()
     assert.equals(0, #asked)
