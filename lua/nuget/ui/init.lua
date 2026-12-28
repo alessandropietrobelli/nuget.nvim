@@ -528,7 +528,7 @@ local function quick_checks(generation, m, on_complete)
     if db then
       for _, pkg in pairs(m.packages) do
         for _, r in ipairs(model.resolutions(pkg)) do
-          model.add_vulnerabilities(m, pkg.id, r.project, fast.vulnerabilities_of(db, pkg.id, r.version))
+          model.add_vulnerabilities(m, pkg.id, r.project, fast.vulnerabilities_of(db, pkg.id, r.version), r.version)
         end
       end
       m.loaded.vulnerable = true
@@ -869,6 +869,43 @@ local function run_steps(steps, picked, summary)
   end)
 end
 
+--- Ask before replacing versions that are there on purpose: a pin, a range, a floating version, or
+--- one per target framework, which `dotnet add` sets for all of them. `cb` gets the projects to
+--- change: all of them, or those with a plain version.
+---@param pkg NugetPackage
+---@param version string
+---@param projects string[]
+---@param only "frameworks"? to ask about nothing else
+---@param cb fun(projects: string[])
+local function confirm_held(pkg, version, projects, only, cb)
+  local plain, held, frameworks = {}, {}, false
+  for _, path in ipairs(projects) do
+    local why = model.held(pkg.projects[path])
+    if why and (not only or why == only) then
+      frameworks = frameworks or why == "frameworks"
+      table.insert(held, ("%s in %s"):format(model.describe(pkg.projects[path], true), solution.project_name(path)))
+    else
+      table.insert(plain, path)
+    end
+  end
+  if #held == 0 then
+    return cb(projects)
+  end
+  local shown = #held > 4 and (table.concat(vim.list_slice(held, 1, 4), "; ") .. ("; and %d more"):format(#held - 4))
+    or table.concat(held, "; ")
+  local all = ("Replace with %s%s"):format(version, frameworks and " in every framework" or "")
+  local rest = #plain > 0 and "Leave as is, change only the other projects" or nil
+  choose(vim.list_extend({ all }, { rest or "Cancel", rest and "Cancel" }), {
+    prompt = ("%s is %s"):format(pkg.id, shown),
+  }, function(choice)
+    if choice == all then
+      cb(projects)
+    elseif choice == rest then
+      cb(plain)
+    end
+  end)
+end
+
 local function versions_of(id, cb)
   local state = S
   notify("Fetching versions of " .. id .. "…")
@@ -953,7 +990,7 @@ local function install(id, version)
   local current, preselect = {}, {}
   if pkg then
     for path, ref in pairs(pkg.projects) do
-      current[path] = semver.effective(ref.requested, ref.resolved)
+      current[path] = model.describe(ref)
     end
     -- A vulnerable transitive package is fixed in the projects that pull it in
     for path in pairs(pkg.transitive) do
@@ -1020,8 +1057,10 @@ local function update(pkg, version)
     notify(pkg.id .. " is already at " .. version .. " or newer everywhere")
     return
   end
-  S.restore_id = pkg.id
-  run_steps(plan.set_version(pkg, version, projects), projects, ("Updated %s to %s"):format(pkg.id, version))
+  confirm_held(pkg, version, projects, nil, function(chosen)
+    S.restore_id = pkg.id
+    run_steps(plan.set_version(pkg, version, chosen), chosen, ("Updated %s to %s"):format(pkg.id, version))
+  end)
 end
 
 --- Where a project's version is written, for the checklists: nothing for the project itself.
@@ -1045,7 +1084,7 @@ local function pick_referencing(title, pkg, preselect, cb)
     local ref = pkg.projects[path]
     table.insert(items, {
       label = solution.project_name(path),
-      detail = (semver.effective(ref.requested, ref.resolved) or "?") .. origin_note(ref),
+      detail = model.describe(ref, true) .. origin_note(ref),
       checked = preselect(path, ref),
       value = path,
     })
@@ -1060,10 +1099,13 @@ end
 --- Set `pkg` to exactly `version` in the chosen projects (up or down).
 local function set_version(pkg, version)
   pick_referencing(("%s → %s"):format(pkg.id, version), pkg, function(_, ref)
-    return semver.effective(ref.requested, ref.resolved) ~= version
+    return not model.is_at(ref, version)
   end, function(projects)
-    S.restore_id = pkg.id
-    run_steps(plan.set_version(pkg, version, projects), projects, ("Set %s to %s"):format(pkg.id, version))
+    -- The list just confirmed shows the ranges; that every framework changes is worth saying
+    confirm_held(pkg, version, projects, "frameworks", function(chosen)
+      S.restore_id = pkg.id
+      run_steps(plan.set_version(pkg, version, chosen), chosen, ("Set %s to %s"):format(pkg.id, version))
+    end)
   end)
 end
 
@@ -1083,13 +1125,14 @@ local function consolidate(pkg, version)
   local function apply(v)
     local projects = {}
     for _, path in ipairs(model.project_paths(pkg)) do
-      local ref = pkg.projects[path]
-      if semver.effective(ref.requested, ref.resolved) ~= v then
+      if not model.is_at(pkg.projects[path], v) then
         table.insert(projects, path)
       end
     end
-    S.restore_id = pkg.id
-    run_steps(plan.set_version(pkg, v, projects), projects, ("Consolidated %s on %s"):format(pkg.id, v))
+    confirm_held(pkg, v, projects, nil, function(chosen)
+      S.restore_id = pkg.id
+      run_steps(plan.set_version(pkg, v, chosen), chosen, ("Consolidated %s on %s"):format(pkg.id, v))
+    end)
   end
   if version then
     return apply(version)
@@ -1275,7 +1318,7 @@ end
 
 --- The confirmation of `U`: the updates grouped by kind, majors last, then what it leaves out.
 ---@param groups table<NugetBump, {pkg: NugetPackage, versions: string[]}[]>
----@param left {label: string, packages: NugetPackage[]}[]
+---@param left {label: string, packages: {id: string}[]}[]
 ---@return string
 local function update_all_prompt(groups, left)
   local parts = {}
@@ -1309,10 +1352,10 @@ end
 local function confirm_update_all(targets)
   local m = S.model
   local groups = { patch = {}, minor = {}, major = {} }
-  local skipped, unchecked, unreadable = {}, {}, {}
+  local skipped, unchecked, unreadable, held = {}, {}, {}, {}
   local planned = {}
   for _, pkg in ipairs(targets) do
-    local plan_groups, missing = model.update_plan(pkg, S.max_bump, S.prerelease)
+    local plan_groups, missing, held_in = model.update_plan(pkg, S.max_bump, S.prerelease)
     local bump = model.plan_bump(plan_groups)
     if bump then
       local versions = vim.tbl_map(function(g)
@@ -1324,11 +1367,17 @@ local function confirm_update_all(targets)
       table.insert(unchecked, pkg)
     elseif missing == "unreadable" then
       table.insert(unreadable, pkg)
-    else
+    elseif missing ~= "held" then
       table.insert(skipped, pkg)
+    end
+    if #held_in > 0 then
+      -- Named with its projects when the others are updated
+      local where = bump and (" in " .. project_names(held_in)) or ""
+      table.insert(held, { id = pkg.id .. where })
     end
   end
   local left = {
+    { label = "left as is (pinned, a range or one version per framework)", packages = held },
     { label = "skipped, " .. (limit_label() or ""), packages = skipped },
     { label = "version unreadable", packages = unreadable },
     { label = "not checked, the versions could not be fetched", packages = unchecked },

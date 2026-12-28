@@ -155,6 +155,10 @@ versions come from the package's feed, leaving out the ones their authors unlist
 be asked directly, `U` asks the feeds first with `dotnet package search`. The highest version on the
 same major shows once the versions are known.
 
+`U` leaves alone, and names, the versions that are there on purpose: a pin (`[12.0.1]`), a range, a
+floating version (`1.*`), or a different version per target framework. `u` asks before replacing one;
+for a project with a version per framework, the change is made in all of them.
+
 Choosing projects opens a checklist: `<Space>` toggles, `a` toggles all, `⏎` confirms, `q` cancels.
 Changes run one at a time, with progress in the header, and the window reloads when they are done.
 

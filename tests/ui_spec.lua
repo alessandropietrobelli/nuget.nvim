@@ -414,6 +414,35 @@ describe("window", function()
     assert.equals("", vim.v.errmsg)
   end)
 
+  it("leaves pinned versions out of U, and asks before u replaces one", function()
+    require("nuget").open({ tab = "updates", package = "Serilog" })
+    local s = wait_loaded()
+    local serilog = s.model.packages["serilog"]
+    for path, ref in pairs(serilog.projects) do
+      if path:match("Api") then
+        ref.requested = "[2.10.0]"
+      end
+    end
+    local asked, _, restore = answering(nil)
+    ui.actions.update_all()
+    ui.actions.update()
+    restore()
+    assert.matches("Serilog → 4%.4%.0", asked[1].prompt)
+    assert.matches("left as is %(pinned, a range or one version per framework%): Serilog in Api$", asked[1].prompt)
+    assert.equals("Serilog is [2.10.0] in Api", asked[2].prompt)
+    assert.same({ "Replace with 4.4.0", "Leave as is, change only the other projects", "Cancel" }, asked[2].items)
+    assert.equals(0, vim.fn.filereadable(dir .. "/calls.log"))
+
+    asked, _, restore = answering(2)
+    ui.actions.update()
+    local log = calls(1)
+    vim.wait(200)
+    restore()
+    assert.equals(1, #asked)
+    assert.equals(1, #log)
+    assert.matches("Lib%.csproj package Serilog", log[1])
+  end)
+
   it("asks before an install changes the central version of other projects", function()
     local function write(name, text)
       vim.fn.mkdir(vim.fs.dirname(dir .. "/" .. name), "p")

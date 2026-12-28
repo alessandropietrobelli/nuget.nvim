@@ -53,6 +53,14 @@ describe("xml", function()
     assert.matches("VersionOverride='8.0.0'", out, 1, true)
   end)
 
+  it("changes every version a package is given under a condition", function()
+    local conditional = '<PackageVersion Include="A" Version="1.0.0" Condition="x" />\n'
+      .. '<PackageVersion Include="B" Version="1.0.0" />\n<PackageVersion Include="A" Version="12.0.0" Condition="y" />'
+    local out = xml.set_version(conditional, "PackageVersion", "A", "version", "13.0.4")
+    assert.equals(2, select(2, out:gsub('Include="A" Version="13%.0%.4"', "")))
+    assert.matches('Include="B" Version="1.0.0"', out, 1, true)
+  end)
+
   it("refuses to overwrite an MSBuild property", function()
     local out, err = xml.set_version(text, "PackageReference", "Dapper", "version", "2.1.0")
     assert.is_nil(out)

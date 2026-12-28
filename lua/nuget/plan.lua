@@ -131,7 +131,7 @@ function M.install(id, pkg, version, projects, keep)
       and (
         central.version == version
         or vim.iter(shared):any(function(p)
-          return pkg.projects[p].resolved == version
+          return not pkg.projects[p].split and pkg.projects[p].resolved == version
         end)
       )
     local label = ("Installing %s %s in %s"):format(id, central and (keep or same) and central.version or version, name)

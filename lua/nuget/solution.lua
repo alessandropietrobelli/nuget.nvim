@@ -228,8 +228,9 @@ end
 
 ---@class NugetCentralVersion
 ---@field file string the file with the PackageVersion
----@field version string as written: a version, a range, a property
----@field edit boolean? `dotnet add` refuses to change it, being in an imported file
+---@field version string as written: a version, a range, a property; several joined by `/`
+---@field edit boolean? not one `dotnet add` can change: it refuses in an imported file, and adds
+--- one more when there are several, each with its condition
 
 --- The central version of a package that applies to a project, if there is one.
 ---@param project string
@@ -238,11 +239,12 @@ end
 function M.central_version(project, id)
   local xml = require("nuget.xml")
   for i, file in ipairs(M.central_files(project) or {}) do
+    local versions = {}
     for _, item in ipairs(xml.find(read(file) or "", "PackageVersion", id)) do
-      local version = xml.version_of(item, "version")
-      if version then
-        return { file = file, version = version.value, edit = i > 1 or nil }
-      end
+      table.insert(versions, (xml.version_of(item, "version") or {}).value)
+    end
+    if #versions > 0 then
+      return { file = file, version = table.concat(versions, "/"), edit = i > 1 or #versions > 1 or nil }
     end
   end
 end
@@ -275,7 +277,7 @@ end
 ---@field kind NugetOriginKind
 ---@field file string? the file holding the version
 ---@field ref_file string? the file holding the PackageReference (or GlobalPackageReference) item
----@field edit boolean? a central version `dotnet add` refuses to change (see NugetCentralVersion)
+---@field edit boolean? a central version `dotnet add` cannot change (see NugetCentralVersion)
 
 --- Where the version of a package reference of a project is written. This decides how to
 --- change it: `dotnet add` handles the project and central cases, but refuses items in

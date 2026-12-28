@@ -8,22 +8,31 @@ local M = {}
 ---@field severity string Low|Moderate|High|Critical
 ---@field url string
 
----@class NugetProjectRef
+--- What some frameworks of a project reference.
+---@class NugetFrameworkRef
 ---@field requested string? as written in the project or Directory.Packages.props
 ---@field resolved string?
 ---@field frameworks string[]
+
+--- With a version per target framework, `requested` and `resolved` are those of the lowest one, which
+--- an update is judged from, and `split` has them all, lowest first.
+---@class NugetProjectRef: NugetFrameworkRef
+---@field split NugetFrameworkRef[]?
 ---@field origin NugetOrigin? where the version is written
 
 ---@class NugetPackage
 ---@field id string
 ---@field projects table<string, NugetProjectRef> direct references, by project path
----@field transitive table<string, string> transitive only: project path -> resolved version
+---@field transitive table<string, string> transitive only: project path -> resolved version, the
+--- lowest when the frameworks differ
+---@field transitive_versions table<string, table<string, true>> every version resolved, by project
 ---@field latest string? from the outdated report
 ---@field latest_hint boolean? the latest version came from a quick check
 ---@field available string[]? every version a feed lists: its flat container (unlisted ones
 --- included) from the quick checks, or `dotnet package search` when `U` needed them
 ---@field vulnerabilities NugetVulnerability[]
 ---@field vulnerable_in table<string, true> projects whose resolved version is vulnerable
+---@field vulnerable_versions table<string, true>
 ---@field deprecation {reasons: string[], alternative: string?}?
 ---@field central string? the shared file (Directory.Packages.props / Directory.Build.props) holding its version
 
@@ -48,7 +57,15 @@ local function package(model, id)
   local key = id:lower()
   local pkg = model.packages[key]
   if not pkg then
-    pkg = { id = id, projects = {}, transitive = {}, vulnerabilities = {}, vulnerable_in = {} }
+    pkg = {
+      id = id,
+      projects = {},
+      transitive = {},
+      transitive_versions = {},
+      vulnerabilities = {},
+      vulnerable_in = {},
+      vulnerable_versions = {},
+    }
     model.packages[key] = pkg
   end
   return pkg
@@ -66,6 +83,51 @@ local function each_entry(report, fn)
       end
     end
   end
+end
+
+--- The version a reference is at: as written, or the resolved one for a range or a floating version.
+---@param ref NugetFrameworkRef
+---@return string?
+function M.version_of(ref)
+  return semver.effective(ref.requested, ref.resolved)
+end
+
+--- What a project references, one per distinct version, lowest first: more than one only with a
+--- version per target framework.
+---@param ref NugetProjectRef
+---@return NugetFrameworkRef[]
+function M.parts(ref)
+  return ref.split or { ref }
+end
+
+--- Why an update has to ask before it replaces what a project references: "range" when it is
+--- pinned (`[12.0.1]`), a range or a floating version, "frameworks" with a version per target
+--- framework. Nil for a plain version.
+---@param ref NugetProjectRef
+---@return "range"|"frameworks"|nil
+function M.held(ref)
+  if ref.split then
+    return "frameworks"
+  end
+  return ref.requested and ref.requested:find("[%[%(%*]") and not ref.requested:find("$(", 1, true) and "range" or nil
+end
+
+--- Add what one framework references to the parts of a project.
+---@param parts NugetFrameworkRef[]
+---@param entry table package entry of a report
+---@param framework string
+local function add_part(parts, entry, framework)
+  for _, part in ipairs(parts) do
+    if part.requested == entry.requestedVersion and part.resolved == entry.resolvedVersion then
+      table.insert(part.frameworks, framework)
+      return
+    end
+  end
+  table.insert(parts, {
+    requested = entry.requestedVersion,
+    resolved = entry.resolvedVersion,
+    frameworks = { framework },
+  })
 end
 
 --- Fold one report into the model.
@@ -93,19 +155,29 @@ function M.apply(model, kind, report)
     end)
   end
 
+  ---@type table<NugetProjectRef, NugetFrameworkRef[]>
+  local parts_of = {}
+
   each_entry(report, function(path, framework, entry, transitive)
     if not entry.id then
       return
     end
     local pkg = package(model, entry.id)
     if transitive then
-      if not pkg.projects[path] then
-        pkg.transitive[path] = entry.resolvedVersion
+      local version = entry.resolvedVersion
+      if version then
+        local versions = pkg.transitive_versions[path] or {}
+        versions[version] = true
+        pkg.transitive_versions[path] = versions
+      end
+      local lowest = pkg.transitive[path]
+      if not pkg.projects[path] and version and (not lowest or semver.compare(version, lowest) < 0) then
+        pkg.transitive[path] = version
       end
     elseif kind == "plain" or kind == "transitive" then
       local ref = pkg.projects[path] or { frameworks = {} }
-      ref.requested = entry.requestedVersion or ref.requested
-      ref.resolved = entry.resolvedVersion or ref.resolved
+      parts_of[ref] = parts_of[ref] or {}
+      add_part(parts_of[ref], entry, framework)
       if not vim.tbl_contains(ref.frameworks, framework) then
         table.insert(ref.frameworks, framework)
       end
@@ -119,6 +191,9 @@ function M.apply(model, kind, report)
       end
     elseif kind == "vulnerable" and entry.vulnerabilities then
       pkg.vulnerable_in[path] = true
+      if entry.resolvedVersion then
+        pkg.vulnerable_versions[entry.resolvedVersion] = true
+      end
       for _, v in ipairs(entry.vulnerabilities) do
         local known = vim.iter(pkg.vulnerabilities):any(function(x)
           return x.url == v.advisoryurl
@@ -134,6 +209,14 @@ function M.apply(model, kind, report)
       }
     end
   end)
+
+  for ref, parts in pairs(parts_of) do
+    table.sort(parts, function(a, b)
+      return semver.compare(M.version_of(a) or "0", M.version_of(b) or "0") < 0
+    end)
+    ref.requested, ref.resolved = parts[1].requested, parts[1].resolved
+    ref.split = #parts > 1 and parts or nil
+  end
 
   -- A complete report supersedes quick checks, which can include unlisted versions.
   if kind == "outdated" and not model.outdated_has_problems then
@@ -188,7 +271,8 @@ end
 ---@param id string
 ---@param project string
 ---@param advisories {severity: string, url: string}[]
-function M.add_vulnerabilities(model, id, project, advisories)
+---@param version string? the one they are about
+function M.add_vulnerabilities(model, id, project, advisories, version)
   if #advisories == 0 then
     return
   end
@@ -197,6 +281,9 @@ function M.add_vulnerabilities(model, id, project, advisories)
     return
   end
   pkg.vulnerable_in[project] = true
+  if version then
+    pkg.vulnerable_versions[version] = true
+  end
   for _, a in ipairs(advisories) do
     local known = vim.iter(pkg.vulnerabilities):any(function(x)
       return x.url == a.url
@@ -223,13 +310,16 @@ end
 function M.resolutions(pkg)
   local out = {}
   for path, ref in pairs(pkg.projects) do
-    local v = ref.resolved or semver.effective(ref.requested, ref.resolved)
-    if v then
-      table.insert(out, { project = path, version = v })
+    for _, part in ipairs(M.parts(ref)) do
+      local v = part.resolved or M.version_of(part)
+      if v then
+        table.insert(out, { project = path, version = v })
+      end
     end
   end
-  for path, v in pairs(pkg.transitive) do
-    if v then
+  -- Also of a project that references the package itself only for some of its frameworks
+  for path, versions in pairs(pkg.transitive_versions) do
+    for v in pairs(versions) do
       table.insert(out, { project = path, version = v })
     end
   end
@@ -242,10 +332,12 @@ end
 function M.versions(pkg)
   local seen, list = {}, {}
   for _, ref in pairs(pkg.projects) do
-    local v = semver.effective(ref.requested, ref.resolved)
-    if v and not seen[v] then
-      seen[v] = true
-      table.insert(list, v)
+    for _, part in ipairs(M.parts(ref)) do
+      local v = M.version_of(part)
+      if v and not seen[v] then
+        seen[v] = true
+        table.insert(list, v)
+      end
     end
   end
   return semver.sort_desc(list)
@@ -268,7 +360,31 @@ function M.is_direct(pkg)
   return next(pkg.projects) ~= nil
 end
 
---- Projects whose version is below `version`.
+--- Whether every framework of the project is at `version`.
+---@param ref NugetProjectRef
+---@param version string
+---@return boolean
+function M.is_at(ref, version)
+  return vim.iter(M.parts(ref)):all(function(part)
+    return M.version_of(part) == version
+  end)
+end
+
+--- What a project references, as text: `12.0.1`, or `12.0.1 net6.0, 13.0.4 net8.0`.
+---@param ref NugetProjectRef
+---@param written boolean? as written, a range included, instead of the version it is at
+---@return string
+function M.describe(ref, written)
+  return table.concat(
+    vim.tbl_map(function(part)
+      local version = written and part.requested or M.version_of(part) or "?"
+      return ref.split and (version .. " " .. table.concat(part.frameworks, " ")) or version
+    end, M.parts(ref)),
+    ", "
+  )
+end
+
+--- Projects whose version, or that of one of their frameworks, is below `version`.
 ---@param pkg NugetPackage
 ---@param version string
 ---@return string[]
@@ -333,7 +449,7 @@ end
 ---@field unreadable boolean? some of them are at a version that cannot be read
 ---@field projects string[]
 
----@alias NugetUpdateMissing "versions"|"unreadable"
+---@alias NugetUpdateMissing "versions"|"unreadable"|"held"
 
 --- How an update kept within `max_bump` changes `pkg`, decided project by project from the
 --- version each one is at: to the latest version when that is within the limit, otherwise to the
@@ -343,14 +459,28 @@ end
 --- A project whose version cannot be read goes to the latest version when there is no limit, and
 --- is left out under one. Nothing is planned when the answer is unknown, and the second value
 --- says why: "versions" when they were never listed (a feed that cannot be asked directly),
---- "unreadable" when no project's version can be read under a limit.
+--- "unreadable" when no project's version can be read under a limit, "held" when no project is left
+--- after leaving out those whose version is there on purpose (see `held`), the third value.
 ---@param pkg NugetPackage
 ---@param max_bump NugetBump
 ---@param include_prerelease boolean?
----@return NugetUpdateGroup[], NugetUpdateMissing?
+---@return NugetUpdateGroup[], NugetUpdateMissing?, string[] held
 function M.update_plan(pkg, max_bump, include_prerelease)
-  if not M.has_update(pkg) then
-    return {}, nil
+  -- A shared version is held for every project using it, whichever of them shows why
+  local held_files = {}
+  for _, ref in pairs(pkg.projects) do
+    if M.held(ref) and ref.origin and solution.is_shared(ref.origin) and ref.origin.file then
+      held_files[ref.origin.file] = true
+    end
+  end
+  local held, below = {}, {}
+  for _, path in ipairs(pkg.latest and M.projects_below(pkg, pkg.latest) or {}) do
+    local ref = pkg.projects[path]
+    local shared = ref.origin and solution.is_shared(ref.origin) and held_files[ref.origin.file]
+    table.insert((M.held(ref) or shared) and held or below, path)
+  end
+  if #below == 0 then
+    return {}, #held > 0 and "held" or nil, held
   end
   local groups, by_version = {}, {}
   local function add(version, bump, path)
@@ -368,7 +498,7 @@ function M.update_plan(pkg, max_bump, include_prerelease)
     table.insert(g.projects, path)
   end
   local readable, unreadable = 0, {}
-  for _, path in ipairs(M.projects_below(pkg, pkg.latest)) do
+  for _, path in ipairs(below) do
     local v = readable_version(pkg.projects[path])
     local bump = v and semver.bump(v, pkg.latest)
     if not bump then
@@ -378,7 +508,7 @@ function M.update_plan(pkg, max_bump, include_prerelease)
       if semver.within(bump, max_bump) then
         add(pkg.latest, bump, path)
       elseif not pkg.available then
-        return {}, "versions"
+        return {}, "versions", held
       else
         local target = semver.highest_within(pkg.available, v, max_bump, include_prerelease)
         if target then
@@ -392,12 +522,12 @@ function M.update_plan(pkg, max_bump, include_prerelease)
       add(pkg.latest, nil, path)
     end
   elseif readable == 0 then
-    return {}, "unreadable"
+    return {}, "unreadable", held
   end
   table.sort(groups, function(a, b)
     return semver.compare(a.version, b.version) < 0
   end)
-  return groups, nil
+  return groups, nil, held
 end
 
 --- The biggest jump of a plan: what it is labelled with. Nil when it is empty, or "major" when
@@ -425,7 +555,16 @@ function M.safe_update(pkg, include_prerelease)
   if M.bump(pkg) ~= "major" or not pkg.available then
     return nil
   end
-  return semver.highest_within(pkg.available, M.update_base(pkg), "minor", include_prerelease)
+  local safe = semver.highest_within(pkg.available, M.update_base(pkg), "minor", include_prerelease)
+  -- All the frameworks of a project change together: not a safe choice for one already above it
+  for _, ref in pairs(safe and pkg.projects or {}) do
+    local parts = M.parts(ref)
+    local lowest, highest = M.version_of(parts[1]), M.version_of(parts[#parts])
+    if ref.split and semver.compare(lowest or "0", safe) < 0 and semver.compare(highest or "0", safe) > 0 then
+      return nil
+    end
+  end
+  return safe
 end
 
 ---@param pkg NugetPackage
