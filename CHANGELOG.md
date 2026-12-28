@@ -17,6 +17,10 @@ keys may land in a minor release; they will always be listed here.
   ([#11](https://github.com/alessandropietrobelli/nuget.nvim/issues/11)).
 - Closing the window while the versions of a package are fetched no longer raises
   an error ([#11](https://github.com/alessandropietrobelli/nuget.nvim/issues/11)).
+- The packages appear as soon as they are read from the solution, instead of "No
+  packages" until every quick check has finished; newer versions, vulnerabilities
+  and deprecations fill in as they arrive
+  ([#15](https://github.com/alessandropietrobelli/nuget.nvim/issues/15)).
 
 ## [0.4.0] - 2026-12-26
 

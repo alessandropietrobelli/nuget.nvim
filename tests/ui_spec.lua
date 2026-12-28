@@ -532,6 +532,42 @@ describe("window", function()
       end, 10))
     end
 
+    it("shows the packages before the quick checks end, and keeps them during a reload", function()
+      local finish
+      fast.latest = function(_, _, _, on_done)
+        finish = on_done
+        return { cancel = function() end }
+      end
+      require("nuget").open()
+      local s = ui.state()
+      assert.matches("Loading packages", s.rows[1].text)
+      local seen_empty = false
+      assert.is_true(vim.wait(5000, function()
+        seen_empty = seen_empty or s.rows[1].text:find("No packages", 1, true) ~= nil
+        return s.rows[1].item ~= nil
+      end, 5))
+      assert.is_false(seen_empty)
+      assert.is_true(s.loading.fast_latest)
+      -- Known already, so they can be acted on
+      assert.is_false(s.stale)
+      ui.actions.switch("updates")()
+      assert.is_not_nil(finish)
+
+      ui.actions.switch("installed")()
+      finish()
+      local shown = s.model
+      finish = nil
+      ui.actions.refresh()
+      assert.is_true(vim.wait(5000, function()
+        return finish ~= nil
+      end, 5))
+      assert.equals(shown, s.model, "the list on screen stays until the new one knows as much")
+      finish()
+      assert.is_true(vim.wait(5000, function()
+        return s.model ~= shown
+      end, 5))
+    end)
+
     it("asks it, and nobody else, about its packages", function()
       require("nuget").open({ tab = "updates" })
       local s = wait_loaded()
