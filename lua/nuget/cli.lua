@@ -81,6 +81,27 @@ function M.error_message(stdout, stderr)
   return first or "dotnet failed without output"
 end
 
+--- How many `dotnet list package` run at once, over every report: a folder without a solution needs
+--- one per project and report.
+M.max_lists = 4
+
+---@type {start: fun(done: fun()), cancelled: boolean?}[]
+local queue = {}
+local active = 0
+
+local function pump()
+  while active < M.max_lists and #queue > 0 do
+    local task = table.remove(queue, 1)
+    if not task.cancelled then
+      active = active + 1
+      task.start(function()
+        active = active - 1
+        pump()
+      end)
+    end
+  end
+end
+
 ---@alias NugetListKind "plain"|"outdated"|"vulnerable"|"deprecated"|"transitive"
 
 local LIST_FLAGS = {
@@ -112,17 +133,20 @@ function M.list(target, kind, opts, cb)
   local paths = target.kind == "solution" and { target.path } or target.projects or {}
   local report = { projects = {}, problems = {} }
   local pending = #paths
-  local jobs = {}
   if pending == 0 then
     vim.schedule(function()
       cb(report)
     end)
   end
+  ---@type {cancelled: boolean?, stop: fun()?}[]
+  local tasks = {}
   for _, path in ipairs(paths) do
-    local job_args = vim.list_extend({ "list", path, "package" }, args)
-    table.insert(
-      jobs,
-      M.run(job_args, { cwd = vim.fs.dirname(path) }, function(ok, stdout, stderr)
+    local task = {}
+    task.start = function(done)
+      local job_args = vim.list_extend({ "list", path, "package" }, args)
+      local job = M.run(job_args, { cwd = vim.fs.dirname(path) }, function(ok, stdout, stderr)
+        task.stop = nil
+        done()
         local data = M.decode(stdout)
         if data then
           vim.list_extend(report.projects, data.projects or {})
@@ -138,12 +162,27 @@ function M.list(target, kind, opts, cb)
           cb(report)
         end
       end)
-    )
+      -- A killed job does not call back: its place is given up here
+      task.stop = function()
+        task.stop = nil
+        job.kill()
+        done()
+      end
+    end
+    table.insert(tasks, task)
+    table.insert(queue, task)
   end
+  pump()
   return {
     kill = function()
-      for _, job in ipairs(jobs) do
-        job.kill()
+      -- All of them first: stopping one lets the next in the queue start
+      for _, task in ipairs(tasks) do
+        task.cancelled = true
+      end
+      for _, task in ipairs(tasks) do
+        if task.stop then
+          task.stop()
+        end
       end
     end,
   }

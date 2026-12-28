@@ -150,9 +150,7 @@ function M.apply(model, kind, report)
         table.insert(model.projects, project.path)
       end
     end
-    table.sort(model.projects, function(a, b)
-      return solution.project_name(a):lower() < solution.project_name(b):lower()
-    end)
+    solution.sort_by_name(model.projects)
   end
 
   ---@type table<NugetProjectRef, NugetFrameworkRef[]>
@@ -347,11 +345,7 @@ end
 ---@param pkg NugetPackage
 ---@return string[]
 function M.project_paths(pkg)
-  local paths = vim.tbl_keys(pkg.projects)
-  table.sort(paths, function(a, b)
-    return solution.project_name(a):lower() < solution.project_name(b):lower()
-  end)
-  return paths
+  return solution.sort_by_name(vim.tbl_keys(pkg.projects))
 end
 
 ---@param pkg NugetPackage
@@ -384,26 +378,39 @@ function M.describe(ref, written)
   )
 end
 
+---@param ref NugetProjectRef
+---@param version string
+---@return boolean
+local function is_below(ref, version)
+  local current = M.version_of(ref)
+  return not current or semver.compare(current, version) < 0
+end
+
 --- Projects whose version, or that of one of their frameworks, is below `version`.
 ---@param pkg NugetPackage
 ---@param version string
 ---@return string[]
 function M.projects_below(pkg, version)
   local out = {}
-  for _, path in ipairs(M.project_paths(pkg)) do
-    local ref = pkg.projects[path]
-    local current = semver.effective(ref.requested, ref.resolved)
-    if not current or semver.compare(current, version) < 0 then
+  for path, ref in pairs(pkg.projects) do
+    if is_below(ref, version) then
       table.insert(out, path)
     end
   end
-  return out
+  return solution.sort_by_name(out)
 end
 
 ---@param pkg NugetPackage
 ---@return boolean
 function M.has_update(pkg)
-  return pkg.latest ~= nil and #M.projects_below(pkg, pkg.latest) > 0
+  if pkg.latest then
+    for _, ref in pairs(pkg.projects) do
+      if is_below(ref, pkg.latest) then
+        return true
+      end
+    end
+  end
+  return false
 end
 
 --- The version a project references, when it can be compared: nil for a `$(Property)` or a
@@ -425,8 +432,8 @@ function M.update_base(pkg)
     return nil
   end
   local base
-  for _, path in ipairs(M.projects_below(pkg, pkg.latest)) do
-    local v = readable_version(pkg.projects[path])
+  for _, ref in pairs(pkg.projects) do
+    local v = is_below(ref, pkg.latest) and readable_version(ref)
     if v and (not base or semver.compare(v, base) < 0) then
       base = v
     end
@@ -497,6 +504,9 @@ function M.update_plan(pkg, max_bump, include_prerelease)
     end
     table.insert(g.projects, path)
   end
+  -- Many projects are at the same few versions
+  ---@type table<string, string|false>
+  local targets = {}
   local readable, unreadable = 0, {}
   for _, path in ipairs(below) do
     local v = readable_version(pkg.projects[path])
@@ -510,7 +520,10 @@ function M.update_plan(pkg, max_bump, include_prerelease)
       elseif not pkg.available then
         return {}, "versions", held
       else
-        local target = semver.highest_within(pkg.available, v, max_bump, include_prerelease)
+        if targets[v] == nil then
+          targets[v] = semver.highest_within(pkg.available, v, max_bump, include_prerelease) or false
+        end
+        local target = targets[v]
         if target then
           add(target, semver.bump(v, target), path)
         end
