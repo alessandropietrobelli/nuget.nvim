@@ -40,6 +40,8 @@ describe("versions in project files", function()
   local feeds_asked
   -- Packages whose feed cannot be told
   local unknown_feed
+  -- Metadata asked for, as id@version
+  local metadata
   -- What was asked, and to which feed
   local routed, private
 
@@ -101,7 +103,7 @@ describe("versions in project files", function()
         cb({ ["newtonsoft.json"] = { { url = "https://advisory", severity = "High", versions = "[12.0.0, 12.0.3)" } } })
       end)
     end
-    unknown_feed, routed, private = {}, {}, nil
+    unknown_feed, routed, private, metadata = {}, {}, nil, {}
     ---@diagnostic disable-next-line: duplicate-set-field
     feeds.of = function(id, folder, _, own_only)
       assert(own_only, "only the user's own credentials, whatever file is opened")
@@ -118,7 +120,16 @@ describe("versions in project files", function()
         if net.offline then
           return cb(nil, true)
         end
-        cb({ id = id, version = version, deprecation = id == "Old" and { reasons = { "Legacy" } } or nil })
+        table.insert(metadata, id .. "@" .. version)
+        if net.unlisted and net.unlisted[version] then
+          return cb({ id = id, version = version, listed = false })
+        end
+        cb({
+          id = id,
+          version = version,
+          listed = true,
+          deprecation = id == "Old" and { reasons = { "Legacy" } } or nil,
+        })
       end)
     end
     ---@diagnostic disable-next-line: duplicate-set-field
@@ -188,9 +199,10 @@ describe("versions in project files", function()
     assert.is_true(vim.wait(2000, cond, 10), what)
   end
 
+  --- What the lines show once every answer is in: `line` shows something by then.
   local function wait_shown(buf, line)
     wait_for(function()
-      return shown(buf)[line] ~= nil
+      return inflight == 0 and shown(buf)[line] ~= nil
     end, "line " .. line .. " shows something")
     return shown(buf)
   end
@@ -640,6 +652,60 @@ describe("versions in project files", function()
     wait_for(function()
       return shown(buf)[2] == nil
     end, "the project follows the saved central version")
+  end)
+
+  it("does not offer versions their authors unlisted", function()
+    net.unlisted = { ["13.0.4"] = true, ["2.1.0"] = true }
+    local buf = open("Api.csproj", PROJECT)
+    local t = wait_shown(buf, 3)
+    assert.matches("↑ 12%.0%.3 patch", t[3])
+    assert.is_nil(t[9], "the only version outside the range is unlisted")
+    -- Nor from the command, which asks nothing for a patch
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    inline.update()
+    wait_for(function()
+      return line(buf, 3):find("12.0.3", 1, true) ~= nil
+    end, "updated to the listed version")
+  end)
+
+  it("gives up on a package whose versions are all unlisted", function()
+    local old, versions = VERSIONS.serilog, { "4.4.0" }
+    net.unlisted = {}
+    for i = 1, 100 do
+      versions[i + 1] = "5.0." .. i
+      net.unlisted["5.0." .. i] = true
+    end
+    VERSIONS.serilog = versions
+    local buf = open("Api.csproj", {
+      '<PackageReference Include="Newtonsoft.Json" Version="12.0.1" />',
+      '<PackageReference Include="Serilog" Version="4.4.0" />',
+    })
+    wait_shown(buf, 1)
+    VERSIONS.serilog = old
+    assert.is_nil(shown(buf)[2])
+    local asked_about = vim.tbl_filter(function(v)
+      return vim.startswith(v, "Serilog@5")
+    end, metadata)
+    assert.is_true(#asked_about <= 20, #asked_about .. " requests")
+  end)
+
+  it("notices a Directory.Packages.props created meanwhile", function()
+    local buf = open("Api.csproj", {
+      '<Project Sdk="Microsoft.NET.Sdk">',
+      '  <ItemGroup><PackageReference Include="Newtonsoft.Json" /></ItemGroup>',
+      "</Project>",
+    })
+    vim.wait(100)
+    assert.same({}, shown(buf))
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/Directory.Packages.props"))
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+      "<Project>",
+      "  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>",
+      '  <ItemGroup><PackageVersion Include="Newtonsoft.Json" Version="12.0.1" /></ItemGroup>',
+      "</Project>",
+    })
+    vim.cmd("silent write")
+    assert.matches("↑ 13%.0%.4 major", wait_shown(buf, 2)[2])
   end)
 
   it("says when there is no package under the cursor", function()

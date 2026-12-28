@@ -68,10 +68,49 @@ describe("xml", function()
     assert.is_nil(out:find("<Version>12.0.1</Version>", 1, true))
   end)
 
+  it("reads items with a > inside an attribute", function()
+    local conditional = table.concat({
+      [[<PackageReference Include="A" Condition="'$(V)' > '1'" Version="1.0.0" />]],
+      [[<PackageReference Condition="'$(V)' > '1'" Include="B">]],
+      [[  <Version Condition="'$(V)' > '2'">2.0.0</Version>]],
+      [[  <PrivateAssets />]],
+      [[</PackageReference>]],
+      [[<PackageReference Include="C" Version="3.0.0" />]],
+    }, "\n")
+    local found = {}
+    for _, item in ipairs(xml.items(conditional, { "PackageReference" })) do
+      table.insert(found, item.attrs.include.value .. " " .. xml.version_of(item, "version").value)
+    end
+    assert.same({ "A 1.0.0", "B 2.0.0", "C 3.0.0" }, found)
+    local out = xml.set_version(conditional, "PackageReference", "B", "version", "2.1.0")
+    assert.equals((conditional:gsub("2%.0%.0", "2.1.0")), out)
+    assert.equals(3, #vim.split(xml.remove(conditional, "PackageReference", "B"), "\n", { trimempty = true }) + 1)
+  end)
+
+  it("removes an item with its line from a file with Windows line endings", function()
+    local out = xml.remove(text:gsub("\n", "\r\n"), "PackageReference", "Serilog")
+    assert.equals((xml.remove(text, "PackageReference", "Serilog"):gsub("\n", "\r\n")), out)
+  end)
+
   it("will not remove one package of a list", function()
     local out, err = xml.remove(text, "PackageReference", "B")
     assert.is_nil(out)
     assert.matches("together with other packages", err)
+  end)
+end)
+
+describe("finding the solution", function()
+  it("works in folders whose names mean something in a glob", function()
+    for _, name in ipairs({ "a,b", "a[1]", "a{b,c}", "a*b", "a b" }) do
+      local dir = vim.fs.normalize(vim.fn.tempname()) .. "/" .. name
+      vim.fn.mkdir(dir .. "/src/Api.sln", "p")
+      vim.fn.writefile({}, dir .. "/B.slnx")
+      vim.fn.writefile({}, dir .. "/A.sln")
+      vim.fn.writefile({}, dir .. "/A.sln.DotSettings")
+      vim.fn.writefile({}, dir .. "/._A.sln")
+      assert.same({ dir .. "/A.sln", dir .. "/B.slnx" }, solution.find_solutions(dir .. "/src"), name)
+      vim.fn.delete(vim.fs.dirname(dir), "rf")
+    end
   end)
 end)
 

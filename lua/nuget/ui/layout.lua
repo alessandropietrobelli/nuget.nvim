@@ -31,16 +31,17 @@ local function geometry(opts)
   local function size(v, total)
     return v <= 1 and math.floor(total * v) or math.floor(v)
   end
-  local width = math.max(math.min(size(opts.width, cols), cols - 4), 60)
-  local height = math.max(math.min(size(opts.height, lines), lines - 4), 16)
+  -- At least 60×16 when a fraction gives less, but never more than the editor has
+  local width = math.min(math.max(math.min(size(opts.width, cols), cols - 4), 60), cols - 2)
+  local height = math.min(math.max(math.min(size(opts.height, lines), lines - 4), 16), lines)
   local row = math.floor((lines - height) / 2)
-  local col = math.floor((cols - width) / 2)
   -- Every window has a border: 2 extra columns and rows each
+  local col = math.floor((cols - width - 2) / 2)
   local header_h, input_h = 2, 1
   local body_row = row + header_h + 2 + input_h + 2
-  local body_h = height - header_h - input_h - 6
-  local details_w = math.floor(width * opts.details_width)
-  local list_w = width - details_w - 2
+  local body_h = math.max(height - header_h - input_h - 6, 1)
+  local details_w = math.max(math.floor(width * opts.details_width), 1)
+  local list_w = math.max(width - details_w - 2, 1)
   return {
     header = { row = row, col = col, width = width, height = header_h },
     input = { row = row + header_h + 2, col = col, width = list_w, height = input_h },

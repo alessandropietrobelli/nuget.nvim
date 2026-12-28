@@ -45,7 +45,9 @@ local DEBOUNCE_MS = 300
 
 --- By feed and id (`key_of`): the versions the feed lists, or false when it does not have the
 --- package or does not let us see it. A package it could not be asked about has no entry.
----@type table<string, {versions: string[]}|false>
+--- That list has unlisted versions too: `listed` has those the feed was asked about before offering
+--- them, true when they are listed and false when it did not say (they are asked about again).
+---@type table<string, {versions: string[], listed: table<string, boolean>}|false>
 local versions_cache = {}
 --- By the same key, while the versions are being fetched: who waits for them.
 ---@type table<string, fun()[]>
@@ -265,7 +267,7 @@ local function fetch_versions(ids, path, done)
         end
       end,
     }, function(id, _, versions)
-      cache[asked[id].key] = { versions = versions }
+      cache[asked[id].key] = { versions = versions, listed = {} }
     end, function()
       for _, id in ipairs(missing) do
         local key = asked[id].key
@@ -293,6 +295,74 @@ local function exact(v)
   return v:match("^%d[%w%.%-+]*$") ~= nil and semver.parse(v) ~= nil
 end
 
+--- How many unlisted versions of a package are skipped, one request each, to find one to offer.
+local MAX_UNLISTED = 20
+
+--- The versions a package written at `written` would be offered: the latest and, next to a major
+--- update, the highest on the same major.
+---@param written string
+---@param versions string[]
+---@param include_prerelease boolean?
+---@return string[]
+local function offered(written, versions, include_prerelease)
+  local latest = semver.max(versions, include_prerelease)
+  if not latest or not exact(written) then
+    return { latest }
+  end
+  local bump = semver.bump(written, latest)
+  if not bump then
+    return {}
+  end
+  return { latest, bump == "major" and semver.highest_within(versions, written, "minor", include_prerelease) or nil }
+end
+
+--- Ask the feed whether the versions about to be offered are listed, and take out those their
+--- authors unlisted, until the ones left are. A version the feed says nothing about is kept.
+--- `done` is called at once when there is nothing to ask.
+---@param entries {id: string, written: string}[]
+---@param path string the file they are written in
+---@param include_prerelease fun(written: string): boolean?
+---@param done fun()
+local function drop_unlisted(entries, path, include_prerelease, done)
+  local tried, dropped = {}, {}
+  local function round()
+    local checks = {}
+    for _, e in ipairs(entries) do
+      local key, feed = key_of(e.id, path)
+      local known = key and versions_cache[key]
+      if known then
+        for _, version in ipairs(offered(e.written, known.versions, include_prerelease(e.written))) do
+          local check = key .. "@" .. version
+          if not known.listed[version] and not tried[check] then
+            tried[check] = true
+            table.insert(checks, { id = e.id, key = key, feed = feed, known = known, version = version })
+          end
+        end
+      end
+    end
+    if #checks == 0 then
+      return done()
+    end
+    fast.each_limited(checks, config().fast_concurrency, function(c, next_one)
+      registry.fetch(c.id, c.version, function(meta)
+        if meta and meta.listed == false then
+          dropped[c.key] = (dropped[c.key] or 0) + 1
+          -- One whose versions are all unlisted, by the hundred: nothing to offer
+          c.known.versions = dropped[c.key] < MAX_UNLISTED
+              and vim.tbl_filter(function(v)
+                return v ~= c.version
+              end, c.known.versions)
+            or {}
+        else
+          c.known.listed[c.version] = meta ~= nil
+        end
+        next_one()
+      end, c.feed)
+    end, round)
+  end
+  round()
+end
+
 --- What the end of an entry's line says, from what is known now: for an exact version the update
 --- with its kind and the same-major choice, vulnerabilities and deprecation; for a range the
 --- latest version when it is outside it. Then the central icon when the version is central.
@@ -316,6 +386,12 @@ function M.chunks(entry, path, central)
   end
   local view = require("nuget.ui.view")
   local out = {}
+  -- Until the feed says whether they are listed, versions are not offered
+  local function settled(include_prerelease)
+    return vim.iter(offered(written, known.versions, include_prerelease)):all(function(v)
+      return known.listed[v] ~= nil
+    end)
+  end
   if exact(written) then
     local include_prerelease = cfg.prerelease or semver.is_prerelease(written)
     local deprecation = deprecations[key_of(entry.id, path, written)]
@@ -329,14 +405,14 @@ function M.chunks(entry, path, central)
       vulnerable_in = {},
       deprecation = type(deprecation) == "table" and deprecation or nil,
     }
-    if pkg.latest and model.has_update(pkg) then
+    if pkg.latest and model.has_update(pkg) and settled(include_prerelease) then
       vim.list_extend(out, view.update_chunks(pkg, icons, include_prerelease))
     end
     vim.list_extend(out, view.badges(pkg, icons, false))
   elseif written:match("^[%[%(]") then
     -- A range: whether the latest version is outside it, without judging the jump
     local latest = semver.max(known.versions, cfg.prerelease)
-    if latest and not semver.in_range(latest, written) then
+    if latest and not semver.in_range(latest, written) and settled(cfg.prerelease) then
       table.insert(out, { " " .. icons.update .. " " .. latest, "NugetUpdate" })
     end
   end
@@ -394,12 +470,23 @@ function M.refresh(buf)
       M.render(buf)
     end
   end
+  local offers = {}
+  for _, entry in ipairs(entries) do
+    local written = written_of(entry, central)
+    if written and (exact(written) or written:match("^[%[%(]")) then
+      table.insert(offers, { id = entry.id, written = written })
+    end
+  end
   fetch_versions(
     vim.tbl_map(function(e)
       return e.id
     end, entries),
     path,
-    redraw
+    function()
+      drop_unlisted(offers, path, function(written)
+        return config().prerelease or (exact(written) and semver.is_prerelease(written))
+      end, redraw)
+    end
   )
   if not advisories then
     fast.advisories(function(db)
@@ -561,6 +648,9 @@ function M.enable()
     group = group,
     pattern = M.patterns,
     callback = function(ev)
+      -- What manages the versions may be new: a Directory.Packages.props just written, or one
+      -- created outside Neovim before this file was read again
+      solution.clear_cache()
       M.attach(ev.buf)
       -- The projects it manages read their central versions from the saved file
       if ev.event == "BufWritePost" and vim.fn.fnamemodify(ev.file, ":t") == "Directory.Packages.props" then
@@ -573,7 +663,10 @@ function M.enable()
   vim.api.nvim_create_autocmd("User", {
     group = group,
     pattern = "NugetPackagesChanged",
-    callback = M.refresh_all,
+    callback = function()
+      solution.clear_cache()
+      M.refresh_all()
+    end,
   })
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and is_package_file(vim.api.nvim_buf_get_name(buf)) then
@@ -643,11 +736,13 @@ end
 --- Every version of a package: its feed's, or else (the feed cannot be told, does not let us in
 --- or does not answer) what the feeds answer to `dotnet package search`, from the file's folder
 --- so its nuget.config applies.
+--- The versions about to be offered are listed ones.
 ---@param id string
 ---@param path string
+---@param written string
 ---@param include_prerelease boolean
 ---@param cb fun(versions: string[])
-local function versions_of(id, path, include_prerelease, cb)
+local function versions_of(id, path, written, include_prerelease, cb)
   local function from_feeds()
     notify("Fetching versions of " .. id .. "…")
     require("nuget.cli").versions(
@@ -668,13 +763,17 @@ local function versions_of(id, path, include_prerelease, cb)
     return from_feeds()
   end
   fetch_versions({ id }, path, function()
-    local key = key_of(id, path)
-    local known = key and versions_cache[key]
-    if known and #known.versions > 0 then
-      cb(semver.sort_desc(known.versions))
-    else
-      from_feeds()
-    end
+    drop_unlisted({ { id = id, written = written } }, path, function()
+      return include_prerelease
+    end, function()
+      local key = key_of(id, path)
+      local known = key and versions_cache[key]
+      if known and #known.versions > 0 then
+        cb(semver.sort_desc(known.versions))
+      else
+        from_feeds()
+      end
+    end)
   end)
 end
 
@@ -823,7 +922,7 @@ function M.version()
     return
   end
   local written = entry.version.value
-  versions_of(entry.id, vim.api.nvim_buf_get_name(buf), wants_prerelease(written), function(versions)
+  versions_of(entry.id, vim.api.nvim_buf_get_name(buf), written, wants_prerelease(written), function(versions)
     pick_version(buf, entry, versions)
   end)
 end
@@ -838,7 +937,7 @@ function M.update()
   end
   local written = entry.version.value
   local include_prerelease = wants_prerelease(written)
-  versions_of(entry.id, vim.api.nvim_buf_get_name(buf), include_prerelease, function(versions)
+  versions_of(entry.id, vim.api.nvim_buf_get_name(buf), written, include_prerelease, function(versions)
     local latest = semver.max(versions, include_prerelease)
     if not latest then
       return notify("No versions found for " .. entry.id, vim.log.levels.WARN)

@@ -31,7 +31,7 @@ function M.open(title, items, cb, opts)
   local footer = "space toggle · a all · ⏎ confirm · q cancel"
   width =
     math.min(math.max(width, vim.fn.strdisplaywidth(footer) + 2, vim.fn.strdisplaywidth(title) + 4), vim.o.columns - 8)
-  local height = math.min(#items, vim.o.lines - 8)
+  local height = math.max(math.min(#items, vim.o.lines - 8), 1)
 
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",

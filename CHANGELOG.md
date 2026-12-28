@@ -21,6 +21,20 @@ keys may land in a minor release; they will always be listed here.
   packages" until every quick check has finished; newer versions, vulnerabilities
   and deprecations fill in as they arrive
   ([#15](https://github.com/alessandropietrobelli/nuget.nvim/issues/15)).
+- The text `Not found at the sources`, which `dotnet` can answer in place of a
+  version, is no longer shown as the latest one. The details say when a package
+  only has prereleases. Thanks to
+  [@jayantkjais](https://github.com/jayantkjais)
+  ([#16](https://github.com/alessandropietrobelli/nuget.nvim/issues/16)).
+- Several small problems ([#18](https://github.com/alessandropietrobelli/nuget.nvim/issues/18)):
+  - The solution is found when its path contains `,`, `[…]` or `{…}`.
+  - Versions their authors unlisted are not offered as updates in project files.
+  - A `Directory.Packages.props` created while Neovim runs is noticed by the
+    project files.
+  - Items with a `>` inside an attribute, such as a `Condition`, are seen.
+  - Removing a package from a props file with Windows line endings leaves no
+    blank line.
+  - The window and its help fit editors smaller than 80×24.
 
 ## [0.4.0] - 2026-12-26
 
