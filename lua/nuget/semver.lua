@@ -8,10 +8,7 @@ local M = {}
 
 ---@param s string
 ---@return NugetVersion?
-function M.parse(s)
-  if type(s) ~= "string" then
-    return nil
-  end
+local function parse(s)
   local raw = vim.trim(s)
   -- Build metadata never takes part in ordering
   local core, pre = raw:gsub("%+.*$", ""):match("^v?([%d%.]+)%-?(.*)$")
@@ -33,6 +30,28 @@ function M.parse(s)
     identifiers = vim.split(pre, ".", { plain = true })
   end
   return { parts = parts, pre = identifiers, raw = raw }
+end
+
+--- What was parsed already: a large solution compares the same few hundred versions over and over.
+---@type table<string, NugetVersion|false>
+local parsed, parsed_count = {}, 0
+
+--- The result is shared by every caller: not to be changed.
+---@param s string
+---@return NugetVersion?
+function M.parse(s)
+  if type(s) ~= "string" then
+    return nil
+  end
+  local v = parsed[s]
+  if v == nil then
+    if parsed_count >= 20000 then
+      parsed, parsed_count = {}, 0
+    end
+    v = parse(s) or false
+    parsed[s], parsed_count = v, parsed_count + 1
+  end
+  return v or nil
 end
 
 --- Order two prerelease identifier lists: numeric identifiers compare as numbers and sort

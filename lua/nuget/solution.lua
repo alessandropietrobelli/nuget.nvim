@@ -102,11 +102,33 @@ function M.resolve(dir, explicit, cb)
   cb({ kind = "projects", path = dir, name = vim.fn.fnamemodify(dir, ":t"), projects = projects })
 end
 
+---@type table<string, string>
+local names = {}
+
 --- Short display name of a project file.
 ---@param path string
 ---@return string
 function M.project_name(path)
-  return (vim.fn.fnamemodify(path, ":t"):gsub("%.%w+proj$", ""))
+  local name = names[path]
+  if not name then
+    name = vim.fn.fnamemodify(path, ":t"):gsub("%.%w+proj$", "")
+    names[path] = name
+  end
+  return name
+end
+
+--- Sort project files by display name.
+---@param paths string[]
+---@return string[] the same list
+function M.sort_by_name(paths)
+  table.sort(paths, function(a, b)
+    local x, y = M.project_name(a):lower(), M.project_name(b):lower()
+    if x ~= y then
+      return x < y
+    end
+    return a < b
+  end)
+  return paths
 end
 
 ---@type table<string, string|false>
@@ -124,11 +146,46 @@ local function read(path)
   return text_cache[path] or nil
 end
 
+--- By tag, file and lower-case package id: the items naming the package.
+---@type table<string, table<string, table<string, NugetXmlItem[]>>>
+local items_cache = {}
+
+--- The items of a file that name a package. The file is read through once for all its packages.
+---@param path string
+---@param tag string
+---@param id string
+---@return NugetXmlItem[]
+local function items_of(path, tag, id)
+  local by_file = items_cache[tag] or {}
+  items_cache[tag] = by_file
+  local by_id = by_file[path]
+  if not by_id then
+    by_id = {}
+    for _, item in ipairs(require("nuget.xml").items(read(path) or "", { tag })) do
+      local include = item.attrs.include or item.attrs.update
+      for part in (include and include.value or ""):gmatch("[^;]+") do
+        local key = vim.trim(part):lower()
+        by_id[key] = by_id[key] or {}
+        table.insert(by_id[key], item)
+      end
+    end
+    by_file[path] = by_id
+  end
+  return by_id[id:lower()] or {}
+end
+
+---@type table<string, string|false>
+local above_cache = {}
+
 ---@param name string
 ---@param dir string
 ---@return string?
 local function find_above(name, dir)
-  return vim.fs.find(name, { path = dir, upward = true, type = "file" })[1]
+  local key = name .. "\0" .. dir
+  if above_cache[key] == nil then
+    above_cache[key] = vim.fs.find(name, { path = dir, upward = true, type = "file" })[1] or false
+  end
+  return above_cache[key] or nil
 end
 
 --- The file an `<Import Project="…">` names, when it can be told without MSBuild: the one of that
@@ -240,7 +297,7 @@ function M.central_version(project, id)
   local xml = require("nuget.xml")
   for i, file in ipairs(M.central_files(project) or {}) do
     local versions = {}
-    for _, item in ipairs(xml.find(read(file) or "", "PackageVersion", id)) do
+    for _, item in ipairs(items_of(file, "PackageVersion", id)) do
       table.insert(versions, (xml.version_of(item, "version") or {}).value)
     end
     if #versions > 0 then
@@ -295,22 +352,18 @@ function M.version_origin(project, id)
     return { kind = kind, file = at and at.file or central, ref_file = ref_file, edit = at and at.edit }
   end
 
-  local text = read(project)
-  if text then
-    for _, item in ipairs(xml.find(text, "PackageReference", id)) do
-      if xml.version_of(item, "versionoverride") then
-        return { kind = "override", file = project, ref_file = project }
-      elseif xml.version_of(item, "version") then
-        return { kind = "project", file = project, ref_file = project }
-      elseif central then
-        return in_central("central", project)
-      end
+  for _, item in ipairs(items_of(project, "PackageReference", id)) do
+    if xml.version_of(item, "versionoverride") then
+      return { kind = "override", file = project, ref_file = project }
+    elseif xml.version_of(item, "version") then
+      return { kind = "project", file = project, ref_file = project }
+    elseif central then
+      return in_central("central", project)
     end
   end
 
   for _, file in ipairs(M.build_files(project)) do
-    local build = read(file)
-    for _, item in ipairs(build and xml.find(build, "PackageReference", id) or {}) do
+    for _, item in ipairs(items_of(file, "PackageReference", id)) do
       if xml.version_of(item, "version") then
         return { kind = "imported", file = file, ref_file = file }
       elseif central then
@@ -321,7 +374,7 @@ function M.version_origin(project, id)
 
   if central then
     for _, file in ipairs(M.central_files(project) or {}) do
-      if #xml.find(read(file) or "", "GlobalPackageReference", id) > 0 then
+      if #items_of(file, "GlobalPackageReference", id) > 0 then
         return { kind = "global", file = file, ref_file = file }
       end
     end
@@ -343,6 +396,8 @@ end
 function M.clear_cache()
   cpm_cache = {}
   text_cache = {}
+  items_cache = {}
+  above_cache = {}
 end
 
 return M

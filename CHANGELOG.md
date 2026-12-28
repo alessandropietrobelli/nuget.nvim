@@ -53,6 +53,13 @@ keys may land in a minor release; they will always be listed here.
   (`[12.0.1]`), a range, a floating version, or one per target framework. `u` asks
   before replacing one
   ([#14](https://github.com/alessandropietrobelli/nuget.nvim/issues/14)).
+- Large solutions no longer block the editor: with 300 projects of 40 references
+  each, putting the list together takes 0.1 s instead of 1.9, and marking a
+  package or typing in the filter 30 ms instead of 700
+  ([#17](https://github.com/alessandropietrobelli/nuget.nvim/issues/17)).
+- In a folder without a solution at most four `dotnet` read the packages at once,
+  instead of one per project all together
+  ([#17](https://github.com/alessandropietrobelli/nuget.nvim/issues/17)).
 
 ## [0.4.0] - 2026-12-26
 

@@ -290,6 +290,24 @@ describe("version origin", function()
     assert.equals(2, #solution.central_files(dir .. "/Api.csproj"))
   end)
 
+  it("goes through a project once for all its packages", function()
+    write("Api.csproj", {
+      '<Project><ItemGroup><PackageReference Include="A" Version="1" /><PackageReference Include="B;C" Version="2" />',
+      "</ItemGroup></Project>",
+    })
+    local api, items, passes = dir .. "/Api.csproj", xml.items, 0
+    xml.items = function(text, tags)
+      passes = passes + (tags[1] == "PackageReference" and 1 or 0)
+      return items(text, tags)
+    end
+    local kinds = vim.tbl_map(function(id)
+      return solution.version_origin(api, id).kind
+    end, { "A", "b", "C", "D" })
+    xml.items = items
+    assert.same({ "project", "project", "project", "unknown" }, kinds)
+    assert.equals(1, passes)
+  end)
+
   it("follows a Directory.Build.props that imports the one above it", function()
     write(
       "Directory.Build.props",
