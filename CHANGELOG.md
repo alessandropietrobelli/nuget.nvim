@@ -35,6 +35,15 @@ keys may land in a minor release; they will always be listed here.
   - Removing a package from a props file with Windows line endings leaves no
     blank line.
   - The window and its help fit editors smaller than 80×24.
+- With central package management, installing a package at another version than the
+  one in `Directory.Packages.props` no longer changes the other projects without
+  asking: the version already there can be used, or changed for all of them
+  ([#12](https://github.com/alessandropietrobelli/nuget.nvim/issues/12)).
+- Central package management is recognised when it is turned on in
+  `Directory.Build.props`, in an imported file, in the project or under a
+  condition, so changing a shared version asks first there too. A version kept in
+  a file that `Directory.Packages.props` imports can be changed
+  ([#12](https://github.com/alessandropietrobelli/nuget.nvim/issues/12)).
 
 ## [0.4.0] - 2026-12-26
 

@@ -59,6 +59,29 @@ describe("xml", function()
     assert.matches("DapperVersion", err)
   end)
 
+  it("adds a reference next to the others, or in a group of its own", function()
+    assert.equals(
+      (
+        text:gsub(
+          'Version="1.0.0" />\n  </ItemGroup>',
+          'Version="1.0.0" />\n    <PackageReference Include="New" />\n  </ItemGroup>'
+        )
+      ),
+      xml.add_reference(text, "New")
+    )
+    assert.equals(text, xml.add_reference(text, "serilog"), "already there")
+    local own = '  <ItemGroup>\n    <PackageReference Include="New" />\n  </ItemGroup>\n</Project>\n'
+    for _, before in ipairs({
+      "<Project>\n",
+      "<Project>\n  <ItemGroup Condition=\"'$(A)' == ''\">\n    <PackageReference Include=\"A\" />\n  </ItemGroup>\n",
+    }) do
+      assert.equals(before .. own, xml.add_reference(before .. "</Project>\n", "New"))
+    end
+    local windows = xml.add_reference("<Project>\r\n</Project>", "New")
+    assert.is_nil(windows:gsub("\r\n", ""):find("\n"))
+    assert.is_nil(xml.add_reference("<Project />", "New"))
+  end)
+
   it("removes an item with its line", function()
     local out = xml.remove(text, "PackageReference", "Serilog")
     assert.is_nil(out:find('Include="Serilog" Version="2.10.0"', 1, true))
@@ -173,6 +196,92 @@ describe("version origin", function()
     assert.same({ kind = "project", file = api, ref_file = api }, solution.version_origin(api, "Serilog"))
   end)
 
+  local ON = "<PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>"
+  local ABOVE = '<Import Project="$([MSBuild]::GetPathOfFileAbove('
+    .. 'Directory.Packages.props, $(MSBuildThisFileDirectory)..))" />'
+  local SERILOG = '<ItemGroup><PackageVersion Include="Serilog" Version="2.10.0" /></ItemGroup>'
+
+  it("recognises central management wherever it is turned on", function()
+    local function case(name, files, central)
+      for path, text in pairs(files) do
+        write(name .. "/" .. path, { "<Project>", text, "</Project>" })
+      end
+      local api = dir .. "/" .. name .. "/src/Api/Api.csproj"
+      if not files["src/Api/Api.csproj"] then
+        write(name .. "/src/Api/Api.csproj", { "<Project />" })
+      end
+      local expected = central and (dir .. "/" .. name .. "/" .. central) or nil
+      assert.equals(expected, solution.central_props(api), name)
+    end
+    case("props", { ["Directory.Packages.props"] = ON }, "Directory.Packages.props")
+    case("build", {
+      ["Directory.Packages.props"] = SERILOG,
+      ["Directory.Build.props"] = ON,
+    }, "Directory.Packages.props")
+    case("parent", {
+      ["Directory.Packages.props"] = ON .. SERILOG,
+      ["src/Directory.Packages.props"] = ABOVE,
+    }, "src/Directory.Packages.props")
+    case("relative", {
+      ["eng/central.props"] = ON,
+      ["Directory.Packages.props"] = '<Import Project="eng\\central.props" />',
+    }, "Directory.Packages.props")
+    case("condition", {
+      ["Directory.Packages.props"] = "<PropertyGroup><ManagePackageVersionsCentrally "
+        .. "Condition=\"'$(ManagePackageVersionsCentrally)' == ''\">true"
+        .. "</ManagePackageVersionsCentrally></PropertyGroup>",
+    }, "Directory.Packages.props")
+    case("project", {
+      ["Directory.Packages.props"] = SERILOG,
+      ["src/Api/Api.csproj"] = ON,
+    }, "Directory.Packages.props")
+    case("opted_out", {
+      ["Directory.Packages.props"] = ON,
+      ["src/Api/Api.csproj"] = ON:gsub("true", "false"),
+    }, nil)
+    case("off", { ["Directory.Packages.props"] = SERILOG }, nil)
+    case("commented", { ["Directory.Packages.props"] = "<!-- " .. ON .. " -->" }, nil)
+    case("no_file", { ["Directory.Build.props"] = ON }, nil)
+  end)
+
+  it("lets one project of a folder opt out, not the others", function()
+    write("Directory.Packages.props", { "<Project>", ON, "</Project>" })
+    write("Out.csproj", { "<Project>", (ON:gsub("true", "false")), "</Project>" })
+    write("In.csproj", { "<Project />" })
+    assert.is_nil(solution.central_props(dir .. "/Out.csproj"))
+    assert.is_not_nil(solution.central_props(dir .. "/In.csproj"))
+  end)
+
+  it("finds a central version in the file it is written in", function()
+    write("Directory.Packages.props", { "<Project>", ON, SERILOG, "</Project>" })
+    write("src/Directory.Packages.props", {
+      "<Project>",
+      ABOVE,
+      '<ItemGroup><PackageVersion Include="Polly" Version="8.0.0" /></ItemGroup>',
+      "</Project>",
+    })
+    write("src/Api/Api.csproj", {
+      '<Project><ItemGroup><PackageReference Include="Serilog" /><PackageReference Include="Polly" />',
+      "</ItemGroup></Project>",
+    })
+    local api = dir .. "/src/Api/Api.csproj"
+    assert.same(
+      { kind = "central", file = dir .. "/Directory.Packages.props", ref_file = api, edit = true },
+      solution.version_origin(api, "Serilog")
+    )
+    assert.same(
+      { kind = "central", file = dir .. "/src/Directory.Packages.props", ref_file = api },
+      solution.version_origin(api, "Polly")
+    )
+  end)
+
+  it("does not loop on files that import each other", function()
+    write("Directory.Packages.props", { '<Project><Import Project="b.props" />', ON, "</Project>" })
+    write("b.props", { '<Project><Import Project="Directory.Packages.props" /></Project>' })
+    write("Api.csproj", { "<Project />" })
+    assert.equals(2, #solution.central_files(dir .. "/Api.csproj"))
+  end)
+
   it("follows a Directory.Build.props that imports the one above it", function()
     write(
       "Directory.Build.props",
@@ -224,6 +333,74 @@ describe("plan", function()
     -- The override is updated in its project, the central version through A, never through C
     assert.same({ "add:/C.csproj", "add:/A.csproj" }, kinds(steps))
     assert.same({ "/A.csproj", "/B.csproj" }, steps[2].shared_with)
+  end)
+
+  it("changes once a central version some projects reference through Directory.Build.props", function()
+    local p = pkg({
+      ["/A.csproj"] = { kind = "central", file = "/D.props", ref_file = "/A.csproj" },
+      ["/B.csproj"] = { kind = "imported_central", file = "/D.props", ref_file = "/Directory.Build.props" },
+    })
+    local steps = plan.set_version(p, "2.0.0", { "/A.csproj" })
+    assert.same({ "/B.csproj" }, plan.also_affected(steps, { "/A.csproj" }))
+    assert.equals(1, #plan.set_version(p, "2.0.0", { "/A.csproj", "/B.csproj" }))
+    -- Removing the reference of A leaves B alone
+    assert.same({}, plan.also_affected(plan.remove(p, { "/A.csproj" }), { "/A.csproj" }))
+  end)
+
+  it("edits a central version kept in an imported file", function()
+    local p = pkg({ ["/A.csproj"] = { kind = "central", file = "/D.props", ref_file = "/A.csproj", edit = true } })
+    assert.same({ "edit:/D.props:PackageVersion" }, kinds(plan.set_version(p, "2.0.0", { "/A.csproj" })))
+  end)
+
+  describe("of an install", function()
+    local central_version
+    before_each(function()
+      central_version = solution.central_version
+    end)
+    after_each(function()
+      solution.central_version = central_version
+    end)
+    local shared = pkg({
+      ["/A.csproj"] = { kind = "central", file = "/D.props", ref_file = "/A.csproj" },
+      ["/C.csproj"] = { kind = "override", file = "/C.csproj", ref_file = "/C.csproj" },
+    })
+    local function versions(steps)
+      return vim.tbl_map(function(s)
+        return ("%s %s %s"):format(s.kind, s.project or s.file, s.version or "-")
+      end, steps)
+    end
+
+    it("adds the version to each project without central management", function()
+      assert.same({ "add /B.csproj 2.0.0" }, versions(plan.install("Pkg", nil, "2.0.0", { "/B.csproj" })))
+    end)
+
+    it("says who else a new central version changes, and can keep the one there", function()
+      solution.central_version = function()
+        return { file = "/D.props", version = "$(PkgVersion)" }
+      end
+      local steps = plan.install("Pkg", shared, "2.0.0", { "/B.csproj" })
+      assert.same({ "add /B.csproj 2.0.0" }, versions(steps))
+      assert.same({ "/A.csproj" }, plan.also_affected(steps, { "/B.csproj" }))
+
+      steps = plan.install("Pkg", shared, "2.0.0", { "/B.csproj" }, true)
+      assert.same({ "add /B.csproj -" }, versions(steps))
+      assert.same({}, plan.also_affected(steps, { "/B.csproj" }))
+      -- The property is already at the version asked for: nothing to change
+      steps = plan.install("Pkg", shared, "1.0.0", { "/B.csproj" })
+      assert.same({ "add /B.csproj -" }, versions(steps))
+      -- An override does not touch the central version
+      steps = plan.install("Pkg", shared, "2.0.0", { "/C.csproj" })
+      assert.same({ "add /C.csproj 2.0.0" }, versions(steps))
+      assert.same({}, plan.also_affected(steps, { "/C.csproj" }))
+    end)
+
+    it("edits an imported file once, and the projects, which dotnet refuses to", function()
+      solution.central_version = function()
+        return { file = "/D.props", version = "1.0.0", edit = true }
+      end
+      local steps = plan.install("Pkg", nil, "2.0.0", { "/B.csproj", "/E.csproj" })
+      assert.same({ "edit /D.props 2.0.0", "reference /B.csproj -", "reference /E.csproj -" }, versions(steps))
+    end)
   end)
 
   it("edits files dotnet will not touch", function()

@@ -179,27 +179,30 @@ function M.entries(text)
   return out
 end
 
----@alias NugetCentralVersions {file: string?, versions: table<string, string>}
+---@alias NugetCentralVersions {files: table<string, string>, versions: table<string, string>}
 
 --- The central versions that apply to a project or props file, read once from the
---- Directory.Packages.props that manages it: lower-case id → version. Empty without one.
+--- Directory.Packages.props that manages it and those it imports: lower-case id → version, and →
+--- the file it is in. Empty without one.
 ---@param path string
 ---@return NugetCentralVersions
 local function central_versions(path)
-  local file = path ~= "" and solution.central_props(path) or nil
-  local text = file and xml.read(file)
-  local versions = {}
-  for _, item in ipairs(text and xml.items(text, { "PackageVersion" }) or {}) do
-    local include = item.attrs.include or item.attrs.update
-    local v = xml.version_of(item, "version")
-    if include and v then
-      for part in include.value:gmatch("[^;]+") do
-        local key = vim.trim(part):lower()
-        versions[key] = versions[key] or v.value
+  local versions, files = {}, {}
+  for _, file in ipairs(path ~= "" and solution.central_files(path) or {}) do
+    for _, item in ipairs(xml.items(xml.read(file) or "", { "PackageVersion" })) do
+      local include = item.attrs.include or item.attrs.update
+      local v = xml.version_of(item, "version")
+      if include and v then
+        for part in include.value:gmatch("[^;]+") do
+          local key = vim.trim(part):lower()
+          if not versions[key] then
+            versions[key], files[key] = v.value, file
+          end
+        end
       end
     end
   end
-  return { file = file, versions = versions }
+  return { files = files, versions = versions }
 end
 
 --- The version an entry asks for: its own, or for a PackageReference without one the central
@@ -653,7 +656,7 @@ function M.enable()
       solution.clear_cache()
       M.attach(ev.buf)
       -- The projects it manages read their central versions from the saved file
-      if ev.event == "BufWritePost" and vim.fn.fnamemodify(ev.file, ":t") == "Directory.Packages.props" then
+      if ev.event == "BufWritePost" and vim.fn.fnamemodify(ev.file, ":e") == "props" then
         M.refresh_all()
       end
     end,
@@ -842,18 +845,19 @@ local function editable_entry()
   if not entry.version then
     local central = central_versions(path)
     local version = written_of(entry, central)
-    if not version or not central.file then
+    local file = central.files[entry.id:lower()]
+    if not version or not file then
       notify(("%s has no version here"):format(entry.id), vim.log.levels.WARN)
       return nil
     end
-    vim.cmd.edit(vim.fn.fnameescape(central.file))
+    vim.cmd.edit(vim.fn.fnameescape(file))
     local target = vim.tbl_filter(function(e)
       return e.id:lower() == entry.id:lower() and e.tag == "PackageVersion"
     end, M.entries(buffer_text(0)))[1]
     if target then
       vim.api.nvim_win_set_cursor(0, { target.row + 1, 0 })
     end
-    notify(("The version of %s is in %s"):format(entry.id, vim.fn.fnamemodify(central.file, ":t")))
+    notify(("The version of %s is in %s"):format(entry.id, vim.fn.fnamemodify(file, ":t")))
     return nil
   end
   if entry.version.value:find("$(", 1, true) then

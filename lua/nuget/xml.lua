@@ -160,6 +160,39 @@ function M.find(text, tag, id)
   end, M.items(text, { tag }))
 end
 
+--- The values a property is given in the text, in order; those in comments are left out.
+---@param text string
+---@param name string
+---@return {value: string, conditional: boolean}[]
+function M.property(text, name)
+  local clean = without_comments(text)
+  local out, pos = {}, 1
+  while true do
+    local s, e = clean:find("<" .. name .. "[%s>]", pos)
+    local gt = s and tag_end(clean, s + #name + 1)
+    if not gt then
+      return out
+    end
+    local value = clean:match("^([^<]*)</" .. name .. "%s*>", gt + 1)
+    if value then
+      table.insert(out, {
+        value = vim.trim(value),
+        conditional = attributes(clean, s + #name + 1, gt).condition ~= nil,
+      })
+    end
+    pos = e + 1
+  end
+end
+
+--- What the `<Import Project="…">` elements of the text name, in order.
+---@param text string
+---@return string[]
+function M.imports(text)
+  return vim.tbl_map(function(item)
+    return item.attrs.project and item.attrs.project.value or ""
+  end, M.items(text, { "Import" }))
+end
+
 --- The version an item sets, and where: an attribute, or a child element of that name.
 ---@param item NugetXmlItem
 ---@param name string "version" | "versionoverride"
@@ -190,6 +223,41 @@ function M.set_version(text, tag, id, name, version)
     return nil, ("the version of %s is the MSBuild property %s: edit that property by hand"):format(id, v.value)
   end
   return text:sub(1, v.start - 1) .. version .. text:sub(v.stop + 1)
+end
+
+--- Add `<PackageReference Include="id" />` to a project: with its other references, when they are in
+--- a group that always applies, or in a group of its own at the end.
+---@param text string
+---@param id string
+---@return string? text, string? error
+function M.add_reference(text, id)
+  if #M.find(text, "PackageReference", id) > 0 then
+    return text
+  end
+  local clean = without_comments(text)
+  local eol = text:find("\r\n", 1, true) and "\r\n" or "\n"
+  local item = ('<PackageReference Include="%s" />'):format(id)
+  -- Inside a <Choose> or a <Target> a group without a condition may still not apply
+  if not clean:find("<Choose[%s>]") and not clean:find("<Target[%s>]") then
+    for from, body in clean:gmatch("<ItemGroup%s*>()(.-)</ItemGroup%s*>") do
+      local last
+      for _, other in ipairs(M.items(body, { "PackageReference" })) do
+        last = other
+      end
+      if last then
+        local at = from + last.stop - 1
+        local before = clean:sub(1, from + last.start - 2):match("\n([ \t]*)$")
+        return text:sub(1, at) .. (before and (eol .. before) or "") .. item .. text:sub(at + 1)
+      end
+    end
+  end
+  local close = clean:find("</Project%s*>%s*$")
+  if not close then
+    return nil, "the project has no </Project>"
+  end
+  local lead = text:sub(1, close - 1):find("\n[ \t]*$") and "" or eol
+  local group = table.concat({ "  <ItemGroup>", "    " .. item, "  </ItemGroup>", "" }, eol)
+  return text:sub(1, close - 1) .. lead .. group .. text:sub(close)
 end
 
 --- Remove the item from the text, together with its line when it is alone on it.

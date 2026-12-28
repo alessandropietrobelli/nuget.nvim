@@ -110,41 +110,10 @@ function M.project_name(path)
 end
 
 ---@type table<string, string|false>
-local cpm_cache = {}
-
---- The Directory.Packages.props that manages a project's versions centrally, if any.
---- MSBuild picks the closest one above the project; it is central only when it turns
---- ManagePackageVersionsCentrally on.
----@param project string
----@return string?
-function M.central_props(project)
-  local dir = vim.fs.dirname(project)
-  if cpm_cache[dir] ~= nil then
-    return cpm_cache[dir] or nil
-  end
-  local props = vim.fs.find("Directory.Packages.props", { path = dir, upward = true, type = "file" })[1]
-  local central = false
-  if props then
-    local ok, lines = pcall(vim.fn.readfile, props)
-    if ok then
-      local text = table.concat(lines, "\n")
-      central = text:match("<ManagePackageVersionsCentrally>%s*[Tt]rue%s*</ManagePackageVersionsCentrally>") and props
-        or false
-    end
-  end
-  -- A project can opt out
-  if central then
-    local ok, lines = pcall(vim.fn.readfile, project)
-    if ok and table.concat(lines, "\n"):match("<ManagePackageVersionsCentrally>%s*[Ff]alse") then
-      central = false
-    end
-  end
-  cpm_cache[dir] = central
-  return central or nil
-end
-
----@type table<string, string|false>
 local text_cache = {}
+--- By project: the Directory.Packages.props files that manage it, false when none does.
+---@type table<string, string[]|false>
+local cpm_cache = {}
 
 ---@param path string
 ---@return string?
@@ -155,34 +124,140 @@ local function read(path)
   return text_cache[path] or nil
 end
 
---- Directory.Build.props above a project, nearest first, following the chain of files that
---- import the next one up (`GetPathOfFileAbove('Directory.Build.props', …)`), then the
---- nearest Directory.Build.targets.
+---@param name string
+---@param dir string
+---@return string?
+local function find_above(name, dir)
+  return vim.fs.find(name, { path = dir, upward = true, type = "file" })[1]
+end
+
+--- The file an `<Import Project="…">` names, when it can be told without MSBuild: the one of that
+--- name in a folder above (`GetPathOfFileAbove`), or a path relative to the importing file.
+---@param project string the attribute
+---@param from string the importing file
+---@return string?
+local function imported_file(project, from)
+  local dir = vim.fs.dirname(from)
+  local above = project:match("GetPathOfFileAbove%(%s*['\"]?([%w%._%-]+)")
+  if above then
+    local parent = vim.fs.dirname(dir)
+    return parent ~= dir and find_above(above, parent) or nil
+  end
+  local path = project:gsub("%$%(MSBuildThisFileDirectory%)", ""):gsub("\\", "/")
+  if path == "" or path:find("[$*]") then
+    return nil
+  end
+  local absolute = path:match("^/") or path:match("^%a:/")
+  path = vim.fs.normalize(absolute and path or (dir .. "/" .. path))
+  return read(path) and path or nil
+end
+
+--- A file and those it imports, directly or not, nearest first.
+---@param file string?
+---@return string[]
+local function with_imports(file)
+  local files, seen = {}, {}
+  local function visit(path)
+    if seen[path] then
+      return
+    end
+    seen[path] = true
+    table.insert(files, path)
+    for _, project in ipairs(require("nuget.xml").imports(read(path) or "")) do
+      local imported = imported_file(project, path)
+      if imported then
+        visit(imported)
+      end
+    end
+  end
+  if file then
+    visit(file)
+  end
+  return files
+end
+
+--- Whether a file turns ManagePackageVersionsCentrally on or off; nil when it does not say. A
+--- condition is not evaluated: turning it on under one counts, turning it off does not.
+---@param path string
+---@return boolean?
+local function central_setting(path)
+  local on
+  for _, p in ipairs(require("nuget.xml").property(read(path) or "", "ManagePackageVersionsCentrally")) do
+    local value = p.value:lower()
+    if value == "true" then
+      on = true
+    elseif value == "false" and not p.conditional then
+      on = false
+    end
+  end
+  return on
+end
+
+--- The Directory.Packages.props files that manage a project's versions centrally, or nil. MSBuild
+--- picks the closest one above the project; the others are those it imports. They apply when
+--- ManagePackageVersionsCentrally is on: in the project, which can also opt out, in one of them,
+--- or in Directory.Build.props.
+---@param project string
+---@return string[]?
+function M.central_files(project)
+  if cpm_cache[project] == nil then
+    local files = with_imports(find_above("Directory.Packages.props", vim.fs.dirname(project)))
+    local on
+    if #files > 0 then
+      local settings = { project }
+      vim.list_extend(settings, files)
+      vim.list_extend(settings, with_imports(find_above("Directory.Build.props", vim.fs.dirname(project))))
+      for _, path in ipairs(settings) do
+        on = central_setting(path)
+        if on ~= nil then
+          break
+        end
+      end
+    end
+    cpm_cache[project] = on and files or false
+  end
+  return cpm_cache[project] or nil
+end
+
+--- The closest of `central_files`, which is where `dotnet add` writes the versions.
+---@param project string
+---@return string?
+function M.central_props(project)
+  return (M.central_files(project) or {})[1]
+end
+
+---@class NugetCentralVersion
+---@field file string the file with the PackageVersion
+---@field version string as written: a version, a range, a property
+---@field edit boolean? `dotnet add` refuses to change it, being in an imported file
+
+--- The central version of a package that applies to a project, if there is one.
+---@param project string
+---@param id string
+---@return NugetCentralVersion?
+function M.central_version(project, id)
+  local xml = require("nuget.xml")
+  for i, file in ipairs(M.central_files(project) or {}) do
+    for _, item in ipairs(xml.find(read(file) or "", "PackageVersion", id)) do
+      local version = xml.version_of(item, "version")
+      if version then
+        return { file = file, version = version.value, edit = i > 1 or nil }
+      end
+    end
+  end
+end
+
+--- Directory.Build.props above a project, nearest first, with the files it imports, then the
+--- nearest Directory.Build.targets with its own.
 ---@param project string
 ---@return string[]
 function M.build_files(project)
-  local files = {}
   local dir = vim.fs.dirname(project)
-  while dir do
-    local props = vim.fs.find("Directory.Build.props", { path = dir, upward = true, type = "file" })[1]
-    if not props then
-      break
+  local files = with_imports(find_above("Directory.Build.props", dir))
+  for _, path in ipairs(with_imports(find_above("Directory.Build.targets", dir))) do
+    if not vim.tbl_contains(files, path) then
+      table.insert(files, path)
     end
-    table.insert(files, props)
-    local text = read(props) or ""
-    if not text:find("GetPathOfFileAbove%(['\"]?Directory%.Build%.props") then
-      break
-    end
-    local parent = vim.fs.dirname(vim.fs.dirname(props))
-    if not parent or parent == vim.fs.dirname(props) then
-      break
-    end
-    dir = parent
-  end
-  local targets =
-    vim.fs.find("Directory.Build.targets", { path = vim.fs.dirname(project), upward = true, type = "file" })[1]
-  if targets then
-    table.insert(files, targets)
   end
   return files
 end
@@ -200,6 +275,7 @@ end
 ---@field kind NugetOriginKind
 ---@field file string? the file holding the version
 ---@field ref_file string? the file holding the PackageReference (or GlobalPackageReference) item
+---@field edit boolean? a central version `dotnet add` refuses to change (see NugetCentralVersion)
 
 --- Where the version of a package reference of a project is written. This decides how to
 --- change it: `dotnet add` handles the project and central cases, but refuses items in
@@ -210,6 +286,12 @@ end
 function M.version_origin(project, id)
   local xml = require("nuget.xml")
   local central = M.central_props(project)
+  ---@param kind NugetOriginKind
+  ---@param ref_file string?
+  local function in_central(kind, ref_file)
+    local at = M.central_version(project, id)
+    return { kind = kind, file = at and at.file or central, ref_file = ref_file, edit = at and at.edit }
+  end
 
   local text = read(project)
   if text then
@@ -219,7 +301,7 @@ function M.version_origin(project, id)
       elseif xml.version_of(item, "version") then
         return { kind = "project", file = project, ref_file = project }
       elseif central then
-        return { kind = "central", file = central, ref_file = project }
+        return in_central("central", project)
       end
     end
   end
@@ -230,17 +312,18 @@ function M.version_origin(project, id)
       if xml.version_of(item, "version") then
         return { kind = "imported", file = file, ref_file = file }
       elseif central then
-        return { kind = "imported_central", file = central, ref_file = file }
+        return in_central("imported_central", file)
       end
     end
   end
 
   if central then
-    local props = read(central)
-    if props and #xml.find(props, "GlobalPackageReference", id) > 0 then
-      return { kind = "global", file = central, ref_file = central }
+    for _, file in ipairs(M.central_files(project) or {}) do
+      if #xml.find(read(file) or "", "GlobalPackageReference", id) > 0 then
+        return { kind = "global", file = file, ref_file = file }
+      end
     end
-    return { kind = "central", file = central }
+    return in_central("central")
   end
   return { kind = "unknown" }
 end
