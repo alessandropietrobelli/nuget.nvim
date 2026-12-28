@@ -1,5 +1,5 @@
 *nuget.txt* NuGet package manager: browse, update, consolidate and audit a .NET solution
-                           For Neovim >= 0.10    Last change: 2026 December 26
+                           For Neovim >= 0.10    Last change: 2026 December 28
 
 ==============================================================================
 Table of Contents                                    *nuget-table-of-contents*

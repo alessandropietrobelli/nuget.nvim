@@ -9,6 +9,8 @@ keys may land in a minor release; they will always be listed here.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
 ### Fixed
 
 - Closing the window while packages are being updated, installed or removed no
@@ -204,7 +206,8 @@ First public release.
   chain and `Directory.Build.targets` are followed.
 - `packages.config` projects are not supported.
 
-[Unreleased]: https://github.com/alessandropietrobelli/nuget.nvim/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/alessandropietrobelli/nuget.nvim/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/alessandropietrobelli/nuget.nvim/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/alessandropietrobelli/nuget.nvim/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/alessandropietrobelli/nuget.nvim/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/alessandropietrobelli/nuget.nvim/compare/v0.1.1...v0.2.0
