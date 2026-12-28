@@ -638,15 +638,21 @@ local function load()
       "transitive",
       opts,
       done("plain", function()
-        -- Show the new model once it knows as much as the one on screen: with the quick checks,
-        -- after them, or the Updates tab would empty for a moment and lose the cursor
+        local function show()
+          S.model, S.stale = fresh, false
+        end
+        -- The first list is shown at once, and the quick checks fill it in. A reload waits for
+        -- them, so that the new model knows as much as the one on screen: the Updates tab would
+        -- empty for a moment and lose the cursor
+        local first = not S.model.loaded.plain
+        if first or not fast_ok then
+          show()
+        end
         if fast_ok then
           quick_checks(generation, fresh, function()
-            S.model, S.stale = fresh, false
+            show()
             render()
           end)
-        else
-          S.model, S.stale = fresh, false
         end
         for _, kind in ipairs({ "outdated", "vulnerable", "deprecated" }) do
           if verify[kind] then
